@@ -1,0 +1,176 @@
+--- a/src/AudioOutputI2S.cpp
++++ b/src/AudioOutputI2S.cpp
+@@ -72,6 +72,12 @@
+ AudioOutputI2S::~AudioOutputI2S()
+ {
+   stop();
++#ifdef MESHTASTIC_AUDIO_PERSISTENT_DRIVER
++  if (i2sOn) {
++    i2s_driver_uninstall((i2s_port_t)portNo);
++    i2sOn = false;
++  }
++#endif
+ }
+ 
+ bool AudioOutputI2S::SetPinout()
+@@ -88,7 +94,13 @@
+         .ws_io_num = wclkPin,
+         .data_out_num = doutPin,
+         .data_in_num = I2S_PIN_NO_CHANGE};
+-    i2s_set_pin((i2s_port_t)portNo, &pins);
++    esp_err_t pinResult = i2s_set_pin((i2s_port_t)portNo, &pins);
++    if (pinResult != ESP_OK) {
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++      audioLogger->printf("AUDIO_DIAG i2s_set_pin failed port=%d err=%d bck=%d ws=%d dout=%d mclk=%d\n", portNo, pinResult, bclkPin, wclkPin, doutPin, mclkPin);
++#endif
++      return false;
++    }
+     return true;
+   #else
+     (void)bclkPin;
+@@ -270,9 +282,14 @@
+ #endif
+       };
+       audioLogger->printf("+%d %p\n", portNo, &i2s_config_dac);
+-      if (i2s_driver_install((i2s_port_t)portNo, &i2s_config_dac, 0, NULL) != ESP_OK)
++      esp_err_t installResult = i2s_driver_install((i2s_port_t)portNo, &i2s_config_dac, 0, NULL);
++      if (installResult != ESP_OK)
+       {
+         audioLogger->println("ERROR: Unable to install I2S drives\n");
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++        audioLogger->printf("AUDIO_DIAG i2s_driver_install failed port=%d err=%d dma_count=%d dma_len=%d\n", portNo, installResult, dma_buf_count, i2s_config_dac.dma_buf_len);
++#endif
++        return false;
+       }
+       if (output_mode == INTERNAL_DAC || output_mode == INTERNAL_PDM)
+       {
+@@ -288,1 +302,7 @@
+-        SetPinout();
++        if (!SetPinout()) {
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++          audioLogger->printf("AUDIO_DIAG uninstall after pin setup failure port=%d\n", portNo);
++#endif
++          i2s_driver_uninstall((i2s_port_t)portNo);
++          return false;
++        }
+@@ -290,1 +310,8 @@
+-      i2s_zero_dma_buffer((i2s_port_t)portNo);
++      esp_err_t zeroResult = i2s_zero_dma_buffer((i2s_port_t)portNo);
++      if (zeroResult != ESP_OK) {
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++        audioLogger->printf("AUDIO_DIAG i2s_zero_dma_buffer failed port=%d err=%d\n", portNo, zeroResult);
++#endif
++        i2s_driver_uninstall((i2s_port_t)portNo);
++        return false;
++      }
+@@ -362,8 +393,16 @@
+ //"i2s_write_bytes" has been removed in the ESP32 Arduino 2.0.0,  use "i2s_write" instead.
+ //    return i2s_write_bytes((i2s_port_t)portNo, (const char *)&s32, sizeof(uint32_t), 0);
+ 
+-    size_t i2s_bytes_written;
+-    i2s_write((i2s_port_t)portNo, (const char*)&s32, sizeof(uint32_t), &i2s_bytes_written, 0);
++    size_t i2s_bytes_written = 0;
++    esp_err_t writeResult = i2s_write((i2s_port_t)portNo, (const char*)&s32, sizeof(uint32_t), &i2s_bytes_written, 0);
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++    static uint32_t writeFailures = 0;
++    if (writeResult != ESP_OK || i2s_bytes_written != sizeof(uint32_t)) {
++      writeFailures++;
++      if (writeFailures == 1 || (writeFailures % 1024) == 0)
++        audioLogger->printf("AUDIO_DIAG i2s_write err=%d bytes=%u failures=%u\n", writeResult, (unsigned)i2s_bytes_written, (unsigned)writeFailures);
++    }
++#endif
+-    return i2s_bytes_written;
++    return writeResult == ESP_OK ? i2s_bytes_written : 0;
+   #elif defined(ESP8266)
+     uint32_t s32 = ((Amplify(ms[RIGHTCHANNEL])) << 16) | (Amplify(ms[LEFTCHANNEL]) & 0xffff);
+@@ -399,8 +438,12 @@
+ 
+   #ifdef ESP32
+     i2s_zero_dma_buffer((i2s_port_t)portNo);
++#ifdef MESHTASTIC_AUDIO_PERSISTENT_DRIVER
++    return true;
++#else
+     audioLogger->printf("UNINSTALL I2S\n");
+     i2s_driver_uninstall((i2s_port_t)portNo); //stop & destroy i2s driver
++#endif
+   #elif defined(ESP8266)
+     i2s_end();
+   #elif defined(ARDUINO_ARCH_RP2040)
+--- a/src/AudioGeneratorRTTTL.cpp
++++ b/src/AudioGeneratorRTTTL.cpp
+@@ -267,27 +267,65 @@
+ 
+ bool AudioGeneratorRTTTL::begin(AudioFileSource *source, AudioOutput *output)
+ {
+-  if (!source) return false;
++  if (!source) {
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++    audioLogger->println("AUDIO_DIAG RTTTL begin failed: null source");
++#endif
++    return false;
++  }
+   file = source;
+-  if (!output) return false;
++  if (!output) {
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++    audioLogger->println("AUDIO_DIAG RTTTL begin failed: null output");
++#endif
++    return false;
++  }
+   this->output = output;
+-  if (!file->isOpen()) return false; // Error
++  if (!file->isOpen()) {
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++    audioLogger->println("AUDIO_DIAG RTTTL begin failed: source not open");
++#endif
++    return false; // Error
++  }
+   
+   len = file->getSize();
+   buff = (char *)malloc(len);
+-  if (!buff) return false;
+-  if (file->read(buff, len) != (uint32_t)len) return false;
++  if (!buff) {
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++    audioLogger->printf("AUDIO_DIAG RTTTL begin failed: malloc len=%u\n", (unsigned)len);
++#endif
++    return false;
++  }
++  if (file->read(buff, len) != (uint32_t)len) {
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++    audioLogger->printf("AUDIO_DIAG RTTTL begin failed: read len=%u\n", (unsigned)len);
++#endif
++    return false;
++  }
+ 
+   ptr = 0;
+   samplesSent = 0;
+   ttlSamples = 0;
+ 
+-  if (!ParseHeader()) return false;
++  if (!ParseHeader()) {
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++    audioLogger->printf("AUDIO_DIAG RTTTL begin failed: parse header, len=%u\n", (unsigned)len);
++#endif
++    return false;
++  }
+ 
+-  if (!output->SetRate( rate )) return false;
+-  if (!output->SetBitsPerSample( 16 )) return false;
+-  if (!output->SetChannels( 2 )) return false;
+-  if (!output->begin()) return false;
++  if (!output->SetRate( rate ) || !output->SetBitsPerSample( 16 ) || !output->SetChannels( 2 )) {
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++    audioLogger->println("AUDIO_DIAG RTTTL begin failed: output format setup");
++#endif
++    return false;
++  }
++  if (!output->begin()) {
++#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
++    audioLogger->println("AUDIO_DIAG RTTTL begin failed: output begin");
++#endif
++    return false;
++  }
+ 
+   running = true;
+   

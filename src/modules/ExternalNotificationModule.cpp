@@ -84,6 +84,9 @@ uint32_t externalTurnedOn[3] = {};
 int32_t ExternalNotificationModule::runOnce()
 {
     if (!moduleConfig.external_notification.enabled) {
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+        LOG_WARN("AUDIO_DIAG notification worker inactive: external_notification.enabled=0");
+#endif
         return INT32_MAX; // we don't need this thread here...
     } else {
 #if HAS_LIBNOTIFY
@@ -227,7 +230,13 @@ bool ExternalNotificationModule::canBuzz()
 
 bool ExternalNotificationModule::wantPacket(const meshtastic_MeshPacket *p)
 {
-    return MeshService::isTextPayload(p);
+    const bool wants = MeshService::isTextPayload(p);
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+    if (wants)
+        LOG_INFO("AUDIO_DIAG text packet candidate id=%u from=%08x to=%08x port=%u", p->id, p->from, p->to,
+                 (unsigned)p->decoded.portnum);
+#endif
+    return wants;
 }
 
 /**
@@ -398,9 +407,21 @@ ExternalNotificationModule::ExternalNotificationModule()
             // The default ringtone is always loaded from userPrefs.jsonc
             strncpy(rtttlConfig.ringtone, USERPREFS_RINGTONE_RTTTL, sizeof(rtttlConfig.ringtone));
         }
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+        LOG_WARN("AUDIO_DIAG ringtone source=%s len=%u value='%.48s'", hasSavedRingtone ? "saved" : "userPrefs",
+                 (unsigned)strlen_P(rtttlConfig.ringtone), rtttlConfig.ringtone);
+#endif
 #endif
 
         LOG_INFO("Init External Notification Module");
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+        LOG_WARN("AUDIO_DIAG config enabled=%u use_i2s=%u use_pwm=%u message_buzzer=%u bell_buzzer=%u buzzer_mode=%u muted=%u timeout=%u output_ms=%u",
+                 (unsigned)moduleConfig.external_notification.enabled, (unsigned)moduleConfig.external_notification.use_i2s_as_buzzer,
+                 (unsigned)moduleConfig.external_notification.use_pwm, (unsigned)moduleConfig.external_notification.alert_message_buzzer,
+                 (unsigned)moduleConfig.external_notification.alert_bell_buzzer, (unsigned)config.device.buzzer_mode,
+                 (unsigned)isSilenced, (unsigned)moduleConfig.external_notification.nag_timeout,
+                 (unsigned)moduleConfig.external_notification.output_ms);
+#endif
 
         output = moduleConfig.external_notification.output ? moduleConfig.external_notification.output
                                                            : EXT_NOTIFICATION_MODULE_OUTPUT;
@@ -459,6 +480,13 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
 
             const bool isDmToUs = !isBroadcast(mp.to) && isToUs(&mp);
             const bool is_muted = isMutedForPacket(mp);
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+            LOG_INFO("AUDIO_DIAG receive id=%u from=%08x to=%08x dm=%u muted=%u enabled=%u silenced=%u msgBuzzer=%u buzzerMode=%u canBuzz=%u",
+                     mp.id, mp.from, mp.to, (unsigned)isDmToUs, (unsigned)is_muted,
+                     (unsigned)moduleConfig.external_notification.enabled, (unsigned)isSilenced,
+                     (unsigned)moduleConfig.external_notification.alert_message_buzzer, (unsigned)config.device.buzzer_mode,
+                     (unsigned)canBuzz());
+#endif
 
             const bool buzzerModeIsDirectOnly =
                 (config.device.buzzer_mode == meshtastic_Config_DeviceConfig_BuzzerMode_DIRECT_MSG_ONLY);
@@ -487,6 +515,11 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
             if (genericShouldAlert || vibraShouldAlert || buzzerShouldAlert) {
                 armNagCycle();
             }
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+            LOG_INFO("AUDIO_DIAG decisions generic=%u vibra=%u buzzer=%u bell=%u nagging=%u timeout=%u",
+                     (unsigned)genericShouldAlert, (unsigned)vibraShouldAlert, (unsigned)buzzerShouldAlert,
+                     (unsigned)containsBell, (unsigned)isNagging, (unsigned)moduleConfig.external_notification.nag_timeout);
+#endif
 
             if (genericShouldAlert) {
                 LOG_INFO("externalNotificationModule - Generic alert");
@@ -514,6 +547,10 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
             setIntervalFromNow(0); // run once so we know if we should do something
         }
     } else {
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+        LOG_WARN("AUDIO_DIAG receive suppressed: enabled=%u silenced=%u from=%08x", (unsigned)moduleConfig.external_notification.enabled,
+                 (unsigned)isSilenced, mp.from);
+#endif
         LOG_INFO("External Notification Module Disabled or muted");
     }
 
@@ -522,6 +559,10 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
 
 void ExternalNotificationModule::triggerBuzzerOutput()
 {
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+    LOG_INFO("AUDIO_DIAG trigger buzzer i2s=%u pwm=%u gpio=%u", (unsigned)moduleConfig.external_notification.use_i2s_as_buzzer,
+             (unsigned)moduleConfig.external_notification.use_pwm, (unsigned)config.device.buzzer_gpio);
+#endif
     if (moduleConfig.external_notification.use_i2s_as_buzzer) {
 #if defined(HAS_I2S) && !MESHTASTIC_EXCLUDE_RTTTL
         audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
@@ -557,6 +598,9 @@ void ExternalNotificationModule::armNagCycle()
                                     ? moduleConfig.external_notification.nag_timeout * 1000UL
                                     : moduleConfig.external_notification.output_ms;
     nagCycleCutoff = millis() + durationMs;
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+    LOG_INFO("AUDIO_DIAG nag armed duration_ms=%u cutoff=%u", (unsigned)durationMs, (unsigned)nagCycleCutoff);
+#endif
     LOG_INFO("Toggling nagCycleCutoff to %lu", nagCycleCutoff);
     isNagging = true;
 }

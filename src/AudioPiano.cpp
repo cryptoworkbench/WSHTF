@@ -111,7 +111,7 @@ int32_t AudioThread::pianoRun()
             void *mem = heap_caps_malloc(sizeof(PianoSynth), MALLOC_CAP_SPIRAM);
             if (!mem)
                 mem = malloc(sizeof(PianoSynth));
-            if (mem && !i2sHasRoom()) {
+            if (mem && !ensureAudioReady()) {
                 free(mem);
                 mem = nullptr;
             }

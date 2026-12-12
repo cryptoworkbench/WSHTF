@@ -16,6 +16,7 @@
 #include <AudioGeneratorRTTTL.h>
 #include <AudioOutputI2S.h>
 #include <ESP8266SAM.h>
+#include <AudioLogger.h>
 
 // A board with an I2S amplifier opts in by defining AUDIO_AMP_ENABLE(on) in its variant.h to power the
 // amp on/off around playback (e.g. an enable pin on an I/O expander). The includes below expose the
@@ -40,24 +41,40 @@ class AudioThread : public concurrency::OSThread
   public:
     AudioThread() : OSThread("Audio") { initOutput(); }
 
-    // The I2S driver takes its DMA buffers (8 x 512 bytes) from internal RAM and ESP8266Audio doesn't check
-    // that this worked: with no room left it went on into i2s_set_pin() on a null driver and the T-Deck
-    // rebooted (LoadProhibited) on every incoming message that plays the ringtone. So check first.
-    static bool i2sHasRoom()
+    bool ensureAudioReady()
     {
-        const size_t need = 8 * 1024; // 4 KB of buffers + the driver's own allocations
-        const size_t block = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-        if (block >= need)
+        if (audioReady)
             return true;
-        LOG_WARN("No internal RAM for I2S audio (largest free block %u bytes), skipping the sound", (unsigned)block);
-        return false;
+        audioReady = audioOut->begin();
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+        LOG_INFO("AUDIO_DIAG I2S ready=%u dmaFree=%u dmaLargest=%u internalFree=%u", (unsigned)audioReady,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+#endif
+        return audioReady;
     }
 
-    void beginRttl(const void *data, uint32_t len)
+    bool beginRttl(const void *data, uint32_t len)
     {
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+        LOG_INFO("AUDIO_DIAG beginRttl len=%u active=%u free=%u largest=%u", (unsigned)len,
+                 i2sRtttl ? (unsigned)i2sRtttl->isRunning() : 0U,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        LOG_INFO("AUDIO_DIAG internalFree=%u psramFree=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+#endif
         pianoOff(); // a ringtone takes the speaker from the piano
-        if (!i2sHasRoom())
-            return;
+        if (i2sRtttl != nullptr)
+            stop();
+        if (!ensureAudioReady()) {
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+            LOG_WARN("AUDIO_DIAG beginRttl rejected: I2S driver unavailable");
+#endif
+            return false;
+        }
         ampEnable(true);
         setCPUFast(true);
         rtttlFile = std::unique_ptr<AudioFileSourcePROGMEM>(new AudioFileSourcePROGMEM(data, len));
@@ -65,17 +82,40 @@ class AudioThread : public concurrency::OSThread
 #ifdef AUDIO_RTTTL_SAMPLE_RATE
         i2sRtttl->SetRate(AUDIO_RTTTL_SAMPLE_RATE);
 #endif
-        if (i2sRtttl->begin(rtttlFile.get(), audioOut.get()))
+        if (i2sRtttl->begin(rtttlFile.get(), audioOut.get())) {
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+            LOG_INFO("AUDIO_DIAG RTTTL started free=%u largest=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+#endif
             playLeadIn();
+            return true;
+        }
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+        LOG_ERROR("AUDIO_DIAG RTTTL begin failed free=%u largest=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+#endif
+        i2sRtttl.reset();
+        rtttlFile.reset();
+        audioOut->stop();
+        setCPUFast(false);
+        ampEnable(false);
+        return false;
     }
 
     // Also handles actually playing the RTTTL, needs to be called in loop
     bool isPlaying()
     {
-        if (i2sRtttl != nullptr) {
-            return i2sRtttl->isRunning() && i2sRtttl->loop();
+        bool playing = false;
+        if (i2sRtttl != nullptr)
+            playing = i2sRtttl->isRunning() && i2sRtttl->loop();
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+        if (!diagnosticPlayStateKnown || playing != diagnosticWasPlaying) {
+            LOG_INFO("AUDIO_DIAG playback state=%s", playing ? "playing" : "stopped");
+            diagnosticWasPlaying = playing;
+            diagnosticPlayStateKnown = true;
         }
-        return false;
+#endif
+        return playing;
     }
 
     void stop()
@@ -85,7 +125,6 @@ class AudioThread : public concurrency::OSThread
             i2sRtttl->stop();
             i2sRtttl = nullptr;
         }
-
         rtttlFile = nullptr;
 
         setCPUFast(false);
@@ -100,7 +139,7 @@ class AudioThread : public concurrency::OSThread
             i2sRtttl = nullptr;
         }
 
-        if (!i2sHasRoom())
+        if (!ensureAudioReady())
             return;
         ampEnable(true);
         if (audioOut->begin())
@@ -165,9 +204,15 @@ class AudioThread : public concurrency::OSThread
 
     void initOutput()
     {
-        audioOut = std::unique_ptr<AudioOutputI2S>(new AudioOutputI2S(1, AudioOutputI2S::EXTERNAL_I2S));
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+        audioLogger = &DEBUG_PORT;
+        LOG_WARN("AUDIO_DIAG enabled: I2S port=1 pins bck=%d ws=%d dout=%d mclk=%d", DAC_I2S_BCK, DAC_I2S_WS, DAC_I2S_DOUT,
+                 DAC_I2S_MCLK);
+#endif
+        audioOut = std::unique_ptr<AudioOutputI2S>(new AudioOutputI2S(1, AudioOutputI2S::EXTERNAL_I2S, 4));
         audioOut->SetPinout(DAC_I2S_BCK, DAC_I2S_WS, DAC_I2S_DOUT, DAC_I2S_MCLK);
         audioOut->SetGain(AUDIO_OUTPUT_GAIN);
+        ensureAudioReady();
     };
 
     // the piano: the notes the UI task struck, and the synth while it sounds (in PSRAM, made on the first
@@ -179,6 +224,11 @@ class AudioThread : public concurrency::OSThread
     int32_t pianoRun();
     void pianoOff();
 
+    bool audioReady = false;
+#ifdef MESHTASTIC_AUDIO_DIAGNOSTICS
+    bool diagnosticWasPlaying = false;
+    bool diagnosticPlayStateKnown = false;
+#endif
     std::unique_ptr<AudioGeneratorRTTTL> i2sRtttl = nullptr;
     std::unique_ptr<AudioOutputI2S> audioOut = nullptr;
 
