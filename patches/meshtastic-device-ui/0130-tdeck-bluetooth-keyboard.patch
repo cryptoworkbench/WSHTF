@@ -1,0 +1,109 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1,6 +1,7 @@
+ #if HAS_TFT && defined(VIEW_320x240) || defined(VIEW_240x320)
+ 
+ #include "graphics/view/TFT/TFTView_320x240.h"
++#include "graphics/TDeckBluetoothKeyboard.h"
+ #include "Arduino.h"
+ #include "graphics/common/BatteryLevel.h"
+ #include "graphics/common/LoRaPresets.h"
+@@ -260,9 +261,12 @@
+     return true; // also when it's the only one: the focus stays
+ }
+ 
++static bool btKeyboardKey(uint32_t key);
++static void btKeyboardOpen(lv_event_t *e);
++
+ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+ {
+-    if (TFTView_320x240::lockKey(indev, key) || TFTView_320x240::mapKey(indev, key) ||
++    if (btKeyboardKey(key) || TFTView_320x240::lockKey(indev, key) || TFTView_320x240::mapKey(indev, key) ||
+         TFTView_320x240::lovedOnesKey(indev, key) ||
+         TFTView_320x240::notesKey(indev, key) || TFTView_320x240::usbCopyKey(indev, key) ||
+         TFTView_320x240::wuiKey(indev, key) || TFTView_320x240::btFilesKey(indev, key))
+@@ -27488,6 +27492,76 @@
+     return ucSegmentDistance(x, y, 17, 32, 25, 25) < line || ucSegmentDistance(x, y, 25, 25, 10, 11) < line;
+ }
+ 
++static lv_obj_t *btKeyboardPanel = nullptr;
++static lv_obj_t *btKeyboardStatus = nullptr;
++static lv_obj_t *btKeyboardCloseButton = nullptr;
++static lv_timer_t *btKeyboardTimer = nullptr;
++static bool btKeyboardVisible = false;
++
++static void btKeyboardClose(void)
++{
++    TDeckBluetoothKeyboard::stop();
++    btKeyboardVisible = false;
++    if (btKeyboardTimer) lv_timer_pause(btKeyboardTimer);
++    if (btKeyboardCloseButton) lv_group_remove_obj(btKeyboardCloseButton);
++    if (btKeyboardPanel) lv_obj_add_flag(btKeyboardPanel, LV_OBJ_FLAG_HIDDEN);
++}
++
++static void btKeyboardUpdate(lv_timer_t *)
++{
++    if (!btKeyboardStatus) return;
++    const char *status = TDeckBluetoothKeyboard::isConnected() ? "Connected - type on the T-Deck" :
++                         TDeckBluetoothKeyboard::isActive() ? "Pair from Bluetooth settings" : "Starting Bluetooth...";
++    lv_label_set_text(btKeyboardStatus, status);
++}
++
++static void btKeyboardOpen(lv_event_t *)
++{
++    if (!btKeyboardPanel) {
++        btKeyboardPanel = lv_obj_create(lv_layer_top());
++        lv_obj_set_size(btKeyboardPanel, 300, 210);
++        lv_obj_center(btKeyboardPanel);
++        lv_obj_set_style_bg_color(btKeyboardPanel, lv_color_hex(0xff20242b), 0);
++        lv_obj_set_style_text_color(btKeyboardPanel, lv_color_white(), 0);
++        lv_obj_t *title = lv_label_create(btKeyboardPanel);
++        lv_label_set_text(title, "Bluetooth keyboard");
++        lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 12);
++        btKeyboardStatus = lv_label_create(btKeyboardPanel);
++        lv_obj_set_width(btKeyboardStatus, 270);
++        lv_obj_set_style_text_align(btKeyboardStatus, LV_TEXT_ALIGN_CENTER, 0);
++        lv_obj_align(btKeyboardStatus, LV_ALIGN_CENTER, 0, 0);
++        lv_obj_t *hint = lv_label_create(btKeyboardPanel);
++        lv_label_set_text(hint, "Select T-Deck Keyboard on your phone or computer.\nUse the Close button to exit.");
++        lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
++        lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -48);
++        btKeyboardCloseButton = lv_btn_create(btKeyboardPanel);
++        lv_obj_set_size(btKeyboardCloseButton, 100, 34);
++        lv_obj_align(btKeyboardCloseButton, LV_ALIGN_BOTTOM_MID, 0, -8);
++        lv_obj_t *closeLabel = lv_label_create(btKeyboardCloseButton);
++        lv_label_set_text(closeLabel, "Close");
++        lv_obj_center(closeLabel);
++        lv_obj_add_event_cb(btKeyboardCloseButton, [](lv_event_t *) { btKeyboardClose(); }, LV_EVENT_CLICKED, nullptr);
++        btKeyboardTimer = lv_timer_create(btKeyboardUpdate, 500, nullptr);
++        lv_timer_pause(btKeyboardTimer);
++    }
++    btKeyboardVisible = true;
++    lv_obj_clear_flag(btKeyboardPanel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(btKeyboardPanel);
++    lv_group_add_obj(lv_group_get_default(), btKeyboardCloseButton);
++    lv_group_focus_obj(btKeyboardCloseButton);
++    lv_timer_resume(btKeyboardTimer);
++    TDeckBluetoothKeyboard::start();
++    btKeyboardUpdate(nullptr);
++}
++
++static bool btKeyboardKey(uint32_t key)
++{
++    if (!btKeyboardVisible) return false;
++    if (key == LV_KEY_ESC || key == 27) btKeyboardClose();
++    else TDeckBluetoothKeyboard::sendKey(key);
++    return true;
++}
++
+ void TFTView_320x240::createBtFilesButton(void)
+ {
+     static lv_image_dsc_t icon;
+@@ -32723,6 +32786,7 @@
+     beginAppFolder(&fileTransferFolder, shapeIcon(fileTransferIcon, fileTransferIconShape), _("File transfer"));
+     createWuiButton();
+     createBtFilesButton();
++    createAppTile(nullptr, _("BT keyboard"), btKeyboardOpen);
+     createUsbSdTile();
+     createUsbCopyButton();
+     beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
