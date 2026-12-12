@@ -22,7 +22,7 @@
          TFTView_320x240::lovedOnesKey(indev, key) ||
          TFTView_320x240::notesKey(indev, key) || TFTView_320x240::usbCopyKey(indev, key) ||
          TFTView_320x240::wuiKey(indev, key) || TFTView_320x240::btFilesKey(indev, key))
-@@ -27488,6 +27492,76 @@
+@@ -27488,6 +27492,93 @@
      return ucSegmentDistance(x, y, 17, 32, 25, 25) < line || ucSegmentDistance(x, y, 25, 25, 10, 11) < line;
  }
  
@@ -96,14 +96,32 @@
 +    return true;
 +}
 +
++static bool btKeyboardIconShape(float x, float y)
++{
++    constexpr float line = 1.6f;
++    if (ucSegmentDistance(x, y, 19, 3, 19, 18) < line || ucSegmentDistance(x, y, 19, 3, 26, 9) < line ||
++        ucSegmentDistance(x, y, 26, 9, 14, 17) < line || ucSegmentDistance(x, y, 19, 18, 26, 12) < line ||
++        ucSegmentDistance(x, y, 26, 12, 14, 4) < line)
++        return true;
++    if (ucSegmentDistance(x, y, 5, 18, 31, 18) < line || ucSegmentDistance(x, y, 5, 18, 5, 31) < line ||
++        ucSegmentDistance(x, y, 5, 31, 31, 31) < line || ucSegmentDistance(x, y, 31, 31, 31, 18) < line)
++        return true;
++    for (float ky : {21.0f, 25.0f})
++        for (float kx : {9.0f, 15.0f, 21.0f, 27.0f})
++            if (x >= kx && x < kx + 2.5f && y >= ky && y < ky + 2.0f)
++                return true;
++    return x >= 13 && x < 23 && y >= 28 && y < 29.5f;
++}
++
  void TFTView_320x240::createBtFilesButton(void)
  {
      static lv_image_dsc_t icon;
-@@ -32723,6 +32786,7 @@
+@@ -32723,6 +32802,8 @@
      beginAppFolder(&fileTransferFolder, shapeIcon(fileTransferIcon, fileTransferIconShape), _("File transfer"));
      createWuiButton();
      createBtFilesButton();
-+    createAppTile(nullptr, _("BT keyboard"), btKeyboardOpen);
++    static lv_image_dsc_t btKeyboardIcon;
++    createAppTile(shapeIcon(btKeyboardIcon, btKeyboardIconShape), _("BT keyboard"), btKeyboardOpen);
      createUsbSdTile();
      createUsbCopyButton();
      beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
