@@ -105,7 +105,7 @@
  }
  
  // puts keypadRead in front of every keyboard (also one plugged in later), encoderRead in front of every encoder
-@@ -30234,6 +30311,1054 @@
+@@ -30234,6 +30311,1052 @@
  #undef wg
  #undef ws
  
@@ -634,7 +634,6 @@
 +        dr.done = true;
 +    }
 +    dr.thinking = false;
-+    vTaskDelete(NULL);
 +}
 +#endif
 +
@@ -663,8 +662,7 @@
 +    dr.thinkPos = dg.pos;
 +    dr.thinkLevel = dg.level;
 +#if defined(ARCH_ESP32)
-+    // on the other core than the screen, at the lowest priority, so the mesh isn't held up
-+    if (xTaskCreatePinnedToCore(drTask, "draughts", 16 * 1024, NULL, 0, NULL, 1) != pdPASS)
++    if (!startBoardSearch<drTask>("draughts", 16 * 1024))
 +        dr.thinking = false;
 +#else
 +    uint32_t id = dr.thinkId;
@@ -1160,7 +1158,7 @@
  static void createTimeoutSwitch(void);
  
  /**
-@@ -30268,6 +31393,7 @@
+@@ -30268,6 +31391,7 @@
      createUsbSdTile();
      createUsbCopyButton();
      beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));

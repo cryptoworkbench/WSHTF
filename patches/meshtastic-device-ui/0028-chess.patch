@@ -23,7 +23,7 @@
  #include "src/libs/tjpgd/tjpgd.h"
  
  #if defined(_WIN32)
-@@ -6035,6 +6038,1197 @@ void TFTView_320x240::ui_event_gps_overlay(lv_event_t *e)
+@@ -6035,6 +6038,1219 @@ void TFTView_320x240::ui_event_gps_overlay(lv_event_t *e)
      }
  }
  
@@ -576,6 +576,30 @@
 +}
 +
 +#if defined(ARCH_ESP32)
++// Reuse each T-Deck worker so it never needs an internal-RAM cleanup task.
++template <TaskFunction_t search> static bool startBoardSearch(const char *name, uint32_t stackSize)
++{
++#if defined(T_DECK) && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
++    static TaskHandle_t worker = nullptr;
++    auto run = [](void *) {
++        for (;;) {
++            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++            search(nullptr);
++        }
++    };
++    if (!worker && xTaskCreatePinnedToCoreWithCaps(run, name, stackSize, nullptr, 1, &worker, 1, MALLOC_CAP_SPIRAM) != pdPASS)
++        return false;
++    xTaskNotifyGive(worker);
++    return true;
++#else
++    auto run = [](void *) {
++        search(nullptr);
++        vTaskDelete(nullptr);
++    };
++    return xTaskCreatePinnedToCore(run, name, stackSize, nullptr, 1, nullptr, 1) == pdPASS;
++#endif
++}
++
 +static void chessTask(void *arg)
 +{
 +    uint32_t id = chess.thinkId;
@@ -586,7 +610,6 @@
 +        chess.done = true;
 +    }
 +    chess.thinking = false;
-+    vTaskDelete(NULL);
 +}
 +#endif
 +
@@ -600,8 +623,7 @@
 +    chess.cancel = false;
 +    chess.thinkId++;
 +#if defined(ARCH_ESP32)
-+    // on the other core than the screen, at the lowest priority, so the mesh isn't held up
-+    if (xTaskCreatePinnedToCore(chessTask, "chess", 24 * 1024, NULL, 0, NULL, 1) != pdPASS)
++    if (!startBoardSearch<chessTask>("chess", 24 * 1024))
 +        chess.thinking = false;
 +#else
 +    uint32_t id = chess.thinkId;
@@ -1221,7 +1243,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -6400,6 +7594,7 @@ void TFTView_320x240::init_screens(void)
+@@ -6400,6 +7616,7 @@ void TFTView_320x240::init_screens(void)
      createTimerButton();
      createAlarmButton();
      createGpsLoggerButton();
