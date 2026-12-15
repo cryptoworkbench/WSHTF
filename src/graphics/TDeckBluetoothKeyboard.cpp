@@ -24,6 +24,7 @@ constexpr char DEVICE_NAME[] = "T-Deck Keyboard";
 BLEServer *server;
 BLECharacteristic *inputReport;
 std::atomic<bool> connected{false};
+std::atomic<uint32_t> connections{0};
 std::atomic<uint16_t> connectionHandle{BLE_HS_CONN_HANDLE_NONE};
 
 class Callbacks : public BLEServerCallbacks
@@ -32,6 +33,7 @@ class Callbacks : public BLEServerCallbacks
     {
         connectionHandle = desc->conn_handle;
         connected = true;
+        ++connections;
     }
     void onDisconnect(BLEServer *, ble_gap_conn_desc *) override
     {
@@ -284,6 +286,10 @@ bool isConnected()
 {
     return connected;
 }
+uint32_t connectionCount()
+{
+    return connections;
+}
 void sendKey(uint32_t key)
 {
     if (!connected || !inputReport)
@@ -315,6 +321,10 @@ bool isActive()
 bool isConnected()
 {
     return false;
+}
+uint32_t connectionCount()
+{
+    return 0;
 }
 void sendKey(uint32_t) {}
 } // namespace TDeckBluetoothKeyboard
