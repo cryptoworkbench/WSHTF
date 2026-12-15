@@ -1,0 +1,239 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -32826,6 +32826,228 @@
+ 
+ static void createTimeoutSwitch(void);
+ 
++// the trig app's icon: one period of a sine wave on its axis
++static bool trigIconShape(float x, float y)
++{
++    constexpr float pi = 3.14159265f, x0 = 4, len = 28, amp = 9;
++    if (x >= x0 && x < x0 + len) {
++        float t = (x - x0) / len * 2 * pi;
++        float slope = amp * 2 * pi / len * std::cos(t);
++        if (std::fabs(y - (18 - amp * std::sin(t))) / std::sqrt(1 + slope * slope) < 1.8f)
++            return true;
++    }
++    return x >= 3 && x < 33 && std::fabs(y - 18) < 0.8f;
++}
++
++static struct {
++    lv_obj_t *button; // home tab entry
++    lv_obj_t *panel;
++    lv_obj_t *modes; // Degrees / Radians
++    lv_obj_t *field;
++    lv_obj_t *unit;
++    lv_obj_t *result[3];
++    lv_obj_t *keyboard;
++    bool radians;
++} trig;
++
++static void hideTrigKeyboard(void)
++{
++    lv_obj_add_flag(trig.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_keyboard_set_textarea(trig.keyboard, NULL);
++}
++
++static void closeTrig(void)
++{
++    hideTrigKeyboard();
++    lv_obj_add_flag(trig.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(trig.button);
++}
++
++/**
++ * @brief sin, cos and tan of the angle in the field, up to 6 decimals without trailing zeros;
++ *        tan is undefined where cos is 0 (90 degrees and so on)
++ */
++static void updateTrig(void)
++{
++    static const char *names[3] = {"sin", "cos", "tan"};
++    const char *text = lv_textarea_get_text(trig.field);
++    bool empty = strspn(text, "-.") == strlen(text);
++    double angle = atof(text);
++    if (!trig.radians)
++        angle = angle * M_PI / 180;
++    double values[3] = {std::sin(angle), std::cos(angle), 0};
++    values[2] = values[0] / values[1];
++    for (int i = 0; i < 3; i++) {
++        char buf[40] = "";
++        if (empty) {
++        } else if (i == 2 && std::fabs(values[1]) < 1e-12) {
++            strcpy(buf, "undefined");
++        } else {
++            snprintf(buf, sizeof(buf), "%.6f", values[i]);
++            char *end = buf + strlen(buf) - 1;
++            while (*end == '0')
++                *end-- = '\0';
++            if (*end == '.')
++                *end = '\0';
++            if (strcmp(buf, "-0") == 0)
++                strcpy(buf, "0");
++        }
++        lv_label_set_text_fmt(trig.result[i], "%s = %s", names[i], buf);
++    }
++}
++
++static void selectTrigMode(bool radians)
++{
++    trig.radians = radians;
++    lv_buttonmatrix_set_button_ctrl(trig.modes, radians, LV_BUTTONMATRIX_CTRL_CHECKED);
++    lv_buttonmatrix_clear_button_ctrl(trig.modes, !radians, LV_BUTTONMATRIX_CTRL_CHECKED);
++    lv_label_set_text(trig.unit, radians ? "rad" : "\xc2\xb0");
++    updateTrig();
++}
++
++static void trigFieldEvent(lv_event_t *e)
++{
++    switch (lv_event_get_code(e)) {
++    case LV_EVENT_VALUE_CHANGED:
++        updateTrig();
++        break;
++    case LV_EVENT_CLICKED:
++        // a tap opens the on-screen keyboard; Enter on the hardware keyboard clicks too
++        if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER) {
++            lv_keyboard_set_mode(trig.keyboard, LV_KEYBOARD_MODE_NUMBER);
++            lv_keyboard_set_textarea(trig.keyboard, trig.field);
++            lv_obj_remove_flag(trig.keyboard, LV_OBJ_FLAG_HIDDEN);
++        }
++        break;
++    case LV_EVENT_KEY: {
++        uint32_t key = lv_event_get_key(e);
++        if (key == LV_KEY_ESC) {
++            closeTrig();
++        } else {
++            // T-Deck letters with digits printed on them, as in the currency number fields
++            char digit = currencyKeyDigit(key);
++            if (digit)
++                lv_textarea_add_char(trig.field, digit);
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++/**
++ * @brief the trig app over the whole home panel (like units): Degrees / Radians and close, the angle,
++ *        its sin, cos and tan below it, and an on-screen keyboard at the bottom
++ */
++static void createTrig(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = trig.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 6, rowH = 30, row2 = gap + rowH + 6, resultsY = row2 + rowH + 6, resultH = 22;
++    lv_obj_t *close = lv_btn_create(panel);
++    lv_obj_set_pos(close, w - gap - 40, gap);
++    lv_obj_set_size(close, 40, rowH);
++    lv_obj_set_style_bg_color(close, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(close, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(close, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(close, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_t *closeLabel = lv_label_create(close);
++    lv_label_set_text(closeLabel, "X");
++    lv_obj_center(closeLabel);
++    lv_obj_add_event_cb(close, [](lv_event_t *) { closeTrig(); }, LV_EVENT_CLICKED, NULL);
++
++    // Degrees / Radians, styled like the unit pair selector
++    static const char *modeMap[] = {"Degrees", "Radians", ""};
++    lv_obj_t *modes = trig.modes = lv_buttonmatrix_create(panel);
++    lv_buttonmatrix_set_map(modes, modeMap);
++    lv_buttonmatrix_set_button_ctrl_all(modes, (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CHECKABLE | LV_BUTTONMATRIX_CTRL_CLICK_TRIG));
++    lv_buttonmatrix_set_one_checked(modes, true);
++    lv_obj_set_pos(modes, gap, gap);
++    lv_obj_set_size(modes, w - 3 * gap - 40, rowH);
++    lv_obj_set_style_pad_all(modes, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_gap(modes, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(modes, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(modes, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(modes, lv_color_hex(0xffb4b4b4), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(modes, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(modes, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(modes, 8, LV_PART_ITEMS | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(modes, 0, LV_PART_ITEMS | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(modes, 0, LV_PART_ITEMS | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(modes, LV_OPA_TRANSP, LV_PART_ITEMS | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(modes, lv_color_hex(0xff303030), LV_PART_ITEMS | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(modes, LV_OPA_COVER, LV_PART_ITEMS | LV_STATE_CHECKED);
++    lv_obj_set_style_bg_color(modes, lv_color_hex(0xff67ea94), LV_PART_ITEMS | LV_STATE_CHECKED);
++    lv_obj_set_style_text_color(modes, lv_color_hex(0xff000000), LV_PART_ITEMS | LV_STATE_CHECKED);
++    lv_obj_add_event_cb(
++        modes,
++        [](lv_event_t *) {
++            selectTrigMode(lv_buttonmatrix_get_selected_button(trig.modes) == 1);
++            lv_group_focus_obj(trig.field); // type right away
++        },
++        LV_EVENT_VALUE_CHANGED, NULL);
++
++    // Angle [field] unit
++    lv_obj_t *angle = lv_label_create(panel);
++    lv_label_set_text(angle, "Angle");
++    lv_obj_set_pos(angle, gap + 2, row2 + 7);
++    constexpr int32_t fieldX = 60, unitW = 36;
++    lv_obj_t *field = trig.field = lv_textarea_create(panel);
++    lv_textarea_set_one_line(field, true);
++    lv_textarea_set_max_length(field, 12);
++    lv_textarea_set_accepted_chars(field, unitNumberChars);
++    lv_obj_set_pos(field, fieldX, row2);
++    lv_obj_set_size(field, w - fieldX - gap - unitW, rowH);
++    lv_obj_set_style_pad_ver(field, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_hor(field, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scrollbar_mode(field, LV_SCROLLBAR_MODE_OFF);
++    lv_obj_add_event_cb(field, trigFieldEvent, LV_EVENT_ALL, NULL);
++    trig.unit = lv_label_create(panel);
++    lv_obj_set_pos(trig.unit, w - gap - unitW + 6, row2 + 7);
++
++    for (int i = 0; i < 3; i++) {
++        trig.result[i] = lv_label_create(panel);
++        lv_obj_set_style_text_font(trig.result[i], &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_pos(trig.result[i], gap + 2, resultsY + i * resultH);
++    }
++
++    trig.keyboard = lv_keyboard_create(panel);
++    lv_obj_set_size(trig.keyboard, LV_PCT(100), h - resultsY - 3 * resultH - 2);
++    lv_obj_align(trig.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
++    lv_keyboard_set_popovers(trig.keyboard, false);
++    copyKeyboardStyle(trig.keyboard);
++    hideKeyboardOnReady(trig.keyboard, hideTrigKeyboard);
++    lv_obj_add_flag(trig.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_event_cb(trig.keyboard, [](lv_event_t *) { hideTrigKeyboard(); }, LV_EVENT_CANCEL, NULL);
++
++    selectTrigMode(false);
++}
++
++static void createTrigTile(void)
++{
++    static lv_image_dsc_t icon;
++    trig.button = createAppTile(shapeIcon(icon, trigIconShape), _("Trig"), [](lv_event_t *) {
++        if (!trig.panel)
++            createTrig();
++        lv_obj_clear_flag(trig.panel, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_move_foreground(trig.panel);
++        lv_group_focus_obj(trig.field);
++    });
++}
++
+ // the utilities folder and its icon: a wrench from the bottom left to the top right, its open jaw at the top
+ static AppFolder utilitiesFolder;
+ static bool utilitiesIconShape(float x, float y)
+@@ -32857,6 +33079,7 @@
+     createLovedOnesButton();
+     createNotesButton();
+     createCalculatorButton();
++    createTrigTile();
+     createCurrencyButton();
+     createUnitButton();
+     createTimerButton();
