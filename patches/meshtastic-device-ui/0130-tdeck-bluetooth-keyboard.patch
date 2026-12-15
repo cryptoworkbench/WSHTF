@@ -22,7 +22,7 @@
          TFTView_320x240::lovedOnesKey(indev, key) ||
          TFTView_320x240::notesKey(indev, key) || TFTView_320x240::usbCopyKey(indev, key) ||
          TFTView_320x240::wuiKey(indev, key) || TFTView_320x240::btFilesKey(indev, key))
-@@ -27510,6 +27514,142 @@
+@@ -27510,6 +27514,114 @@
      return ucSegmentDistance(x, y, 17, 32, 25, 25) < line || ucSegmentDistance(x, y, 25, 25, 10, 11) < line;
  }
  
@@ -32,40 +32,13 @@
 +static lv_timer_t *btKeyboardTimer = nullptr;
 +static bool btKeyboardVisible = false;
 +static lv_obj_t *btKeyboardCount = nullptr;
-+static const char *btKeyboardCountFile = "/prefs/btkbconn.dat";
-+static uint32_t btKeyboardTotal = 0; // connections made, over all sessions
-+static uint32_t btKeyboardSeen = 0;  // TDeckBluetoothKeyboard::connectionCount() already in the total
++static lv_obj_t *btKeyboardHint = nullptr;
 +
-+static void btKeyboardLoadCount(void)
-+{
-+    File file = fileSystem.open(btKeyboardCountFile, "r");
-+    if (!file)
-+        return;
-+    char buf[12] = {};
-+    file.read((uint8_t *)buf, sizeof(buf) - 1);
-+    file.close();
-+    btKeyboardTotal = strtoul(buf, nullptr, 10);
-+}
-+
-+static void btKeyboardSaveCount(void)
-+{
-+    fileSystem.mkdir("/prefs");
-+    File file = fileSystem.open(btKeyboardCountFile, "w");
-+    if (!file) {
-+        ILOG_ERROR("cannot write %s", btKeyboardCountFile);
-+        return;
-+    }
-+    char buf[12];
-+    int len = snprintf(buf, sizeof(buf), "%lu\n", (unsigned long)btKeyboardTotal);
-+    file.write((const uint8_t *)buf, len);
-+    file.close();
-+}
-+
++// the links open right now, not a running total
 +static void btKeyboardShowCount(void)
 +{
 +    if (btKeyboardCount)
-+        lv_label_set_text_fmt(btKeyboardCount, btKeyboardTotal == 1 ? "1 connection made" : "%lu connections made",
-+                              (unsigned long)btKeyboardTotal);
++        lv_label_set_text_fmt(btKeyboardCount, "%lu connected now", (unsigned long)TDeckBluetoothKeyboard::connectionCount());
 +}
 +
 +static void btKeyboardClose(void)
@@ -80,23 +53,23 @@
 +static void btKeyboardUpdate(lv_timer_t *)
 +{
 +    if (!btKeyboardStatus) return;
-+    uint32_t made = TDeckBluetoothKeyboard::connectionCount();
-+    if (made != btKeyboardSeen) {
-+        btKeyboardTotal += made - btKeyboardSeen;
-+        btKeyboardSeen = made;
-+        btKeyboardSaveCount();
-+        btKeyboardShowCount();
-+    }
-+    const char *status = TDeckBluetoothKeyboard::isConnected() ? "Connected - type on the T-Deck" :
++    btKeyboardShowCount();
++    bool failed = TDeckBluetoothKeyboard::pairingFailed();
++    const char *status = failed ? "Pairing failed" :
++                         TDeckBluetoothKeyboard::isConnected() ? "Connected - type on the T-Deck" :
 +                         TDeckBluetoothKeyboard::isActive() ? "Pair from Bluetooth settings" : "Starting Bluetooth...";
 +    lv_label_set_text(btKeyboardStatus, status);
++    const char *hint = failed ? "Remove T-Deck Keyboard on your phone or computer, then pair it again." :
++                                "Select T-Deck Keyboard on your phone or computer.\nUse the Close button to exit.";
++    if (strcmp(lv_label_get_text(btKeyboardHint), hint) != 0)
++        lv_label_set_text(btKeyboardHint, hint);
 +}
 +
 +static void btKeyboardOpen(lv_event_t *)
 +{
 +    if (!btKeyboardPanel) {
 +        btKeyboardPanel = lv_obj_create(lv_layer_top());
-+        lv_obj_set_size(btKeyboardPanel, 300, 210);
++        lv_obj_set_size(btKeyboardPanel, 300, 230);
 +        lv_obj_center(btKeyboardPanel);
 +        lv_obj_set_style_bg_color(btKeyboardPanel, lv_color_hex(0xff20242b), 0);
 +        lv_obj_set_style_text_color(btKeyboardPanel, lv_color_white(), 0);
@@ -106,16 +79,15 @@
 +        btKeyboardCount = lv_label_create(btKeyboardPanel);
 +        lv_obj_set_style_text_color(btKeyboardCount, lv_color_hex(0xffa0c8ff), 0);
 +        lv_obj_align(btKeyboardCount, LV_ALIGN_TOP_MID, 0, 34);
-+        btKeyboardLoadCount();
-+        btKeyboardSeen = TDeckBluetoothKeyboard::connectionCount();
 +        btKeyboardStatus = lv_label_create(btKeyboardPanel);
 +        lv_obj_set_width(btKeyboardStatus, 270);
 +        lv_obj_set_style_text_align(btKeyboardStatus, LV_TEXT_ALIGN_CENTER, 0);
-+        lv_obj_align(btKeyboardStatus, LV_ALIGN_CENTER, 0, 0);
-+        lv_obj_t *hint = lv_label_create(btKeyboardPanel);
++        lv_obj_align(btKeyboardStatus, LV_ALIGN_TOP_MID, 0, 58);
++        lv_obj_t *hint = btKeyboardHint = lv_label_create(btKeyboardPanel);
++        lv_obj_set_width(hint, 268);
 +        lv_label_set_text(hint, "Select T-Deck Keyboard on your phone or computer.\nUse the Close button to exit.");
 +        lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
-+        lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -48);
++        lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -46);
 +        btKeyboardCloseButton = lv_btn_create(btKeyboardPanel);
 +        lv_obj_set_size(btKeyboardCloseButton, 100, 34);
 +        lv_obj_align(btKeyboardCloseButton, LV_ALIGN_BOTTOM_MID, 0, -8);
@@ -165,7 +137,7 @@
  void TFTView_320x240::createBtFilesButton(void)
  {
      static lv_image_dsc_t icon;
-@@ -32743,6 +32883,8 @@
+@@ -32743,6 +32855,8 @@
      beginAppFolder(&fileTransferFolder, shapeIcon(fileTransferIcon, fileTransferIconShape), _("File transfer"));
      createWuiButton();
      createBtFilesButton();

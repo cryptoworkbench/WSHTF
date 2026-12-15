@@ -12,6 +12,7 @@
 #include <BLEUtils.h>
 #include <atomic>
 #include <climits>
+#include <esp_mac.h>
 
 namespace
 {
@@ -24,7 +25,8 @@ constexpr char DEVICE_NAME[] = "T-Deck Keyboard";
 BLEServer *server;
 BLECharacteristic *inputReport;
 std::atomic<bool> connected{false};
-std::atomic<uint32_t> connections{0};
+std::atomic<uint32_t> connections{0}; // live links
+std::atomic<bool> failed{false};
 std::atomic<uint16_t> connectionHandle{BLE_HS_CONN_HANDLE_NONE};
 
 class Callbacks : public BLEServerCallbacks
@@ -35,13 +37,56 @@ class Callbacks : public BLEServerCallbacks
         connected = true;
         ++connections;
     }
-    void onDisconnect(BLEServer *, ble_gap_conn_desc *) override
+    void onDisconnect(BLEServer *, ble_gap_conn_desc *desc) override
     {
-        connected = false;
-        connectionHandle = BLE_HS_CONN_HANDLE_NONE;
+        if (connections > 0)
+            --connections;
+        connected = connections > 0;
+        if (desc && desc->conn_handle == connectionHandle)
+            connectionHandle = BLE_HS_CONN_HANDLE_NONE;
         BLEDevice::startAdvertising();
     }
 };
+
+// Our own, so Meshtastic's phone-pairing callbacks don't run for the keyboard's links
+class SecurityCallbacks : public BLESecurityCallbacks
+{
+    uint32_t onPassKeyRequest() override { return 0; }
+    void onPassKeyNotify(uint32_t) override {}
+    bool onSecurityRequest() override { return true; }
+    bool onConfirmPIN(uint32_t) override { return true; }
+    void onAuthenticationComplete(ble_gap_conn_desc *desc, int status) override
+    {
+        bool ok = status == 0 && desc && desc->sec_state.encrypted;
+        failed = !ok;
+        if (ok)
+            LOG_INFO("T-Deck HID: link encrypted, bonded=%d", desc->sec_state.bonded);
+        else
+            LOG_WARN("T-Deck HID: pairing/encryption failed, status=%d", status);
+    }
+};
+
+// A random static address of the keyboard's own, fixed per T-Deck (from its MAC), so a computer's
+// keyboard pairing never meets Meshtastic's GATT database on the public address
+bool useKeyboardAddress()
+{
+    uint8_t mac[6] = {};
+    if (esp_read_mac(mac, ESP_MAC_BT) != ESP_OK)
+        return false;
+    uint8_t addr[6]; // NimBLE order: least significant byte first
+    for (int i = 0; i < 6; i++)
+        addr[i] = mac[5 - i];
+    addr[0] ^= 0x4b; // differ from the public address
+    addr[5] |= 0xc0; // the two top bits set: a random static address
+    return BLEDevice::setOwnAddr(addr) && BLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM);
+}
+
+// Back to the public address before handing the stack back to Meshtastic
+void shutdownStack()
+{
+    BLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC);
+    BLEDevice::deinit(false);
+}
 
 class Runtime final : public concurrency::OSThread
 {
@@ -75,6 +120,13 @@ class Runtime final : public concurrency::OSThread
             LOG_INFO("T-Deck HID: report descriptor ready; heap=%u", (unsigned)ESP.getFreeHeap());
             BLEDevice::init(DEVICE_NAME);
             LOG_INFO("T-Deck HID: NimBLE initialized; heap=%u", (unsigned)ESP.getFreeHeap());
+            if (!useKeyboardAddress())
+                LOG_WARN("T-Deck HID: own address not set, using the public one");
+            connections = 0;
+            connected = false;
+            failed = false;
+            static SecurityCallbacks securityCallbacks;
+            BLEDevice::setSecurityCallbacks(&securityCallbacks);
             BLESecurity security;
             security.setCapability(ESP_IO_CAP_NONE);
             security.setAuthenticationMode(true, false, false);
@@ -100,7 +152,7 @@ class Runtime final : public concurrency::OSThread
             inputReport->addDescriptor(ref);
             if (!service->start()) {
                 LOG_ERROR("T-Deck HID: GATT service start failed");
-                BLEDevice::deinit(false);
+                shutdownStack();
                 server = nullptr;
                 inputReport = nullptr;
                 esp32BluetoothReturn();
@@ -112,7 +164,7 @@ class Runtime final : public concurrency::OSThread
             adv->addServiceUUID(HID_SERVICE);
             if (!adv->start()) {
                 LOG_ERROR("T-Deck HID: advertising start failed");
-                BLEDevice::deinit(false);
+                shutdownStack();
                 server = nullptr;
                 inputReport = nullptr;
                 esp32BluetoothReturn();
@@ -127,10 +179,11 @@ class Runtime final : public concurrency::OSThread
                 for (uint8_t wait = 0; wait < 20 && connected; ++wait)
                     delay(10);
             }
-            BLEDevice::deinit(false);
+            shutdownStack();
             server = nullptr;
             inputReport = nullptr;
             connected = false;
+            connections = 0;
             esp32BluetoothReturn();
             state = 0;
         }
@@ -290,6 +343,10 @@ uint32_t connectionCount()
 {
     return connections;
 }
+bool pairingFailed()
+{
+    return failed;
+}
 void sendKey(uint32_t key)
 {
     if (!connected || !inputReport)
@@ -325,6 +382,10 @@ bool isConnected()
 uint32_t connectionCount()
 {
     return 0;
+}
+bool pairingFailed()
+{
+    return false;
 }
 void sendKey(uint32_t) {}
 } // namespace TDeckBluetoothKeyboard
