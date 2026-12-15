@@ -1,0 +1,58 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -32826,6 +32826,23 @@
+ 
+ static void createTimeoutSwitch(void);
+ 
++// the utilities folder and its icon: a wrench from the bottom left to the top right, its open jaw at the top
++static AppFolder utilitiesFolder;
++static bool utilitiesIconShape(float x, float y)
++{
++    constexpr float hx = 24.5f, hy = 11.5f; // the middle of the head
++    float rh = std::hypot(x - hx, y - hy);
++    if (rh < 7.5f) {
++        float along = ((x - hx) - (y - hy)) * 0.7071f; // toward the top right
++        float across = ((x - hx) + (y - hy)) * 0.7071f;
++        return !(along > -1.5f && std::fabs(across) < 2.6f); // the jaw's opening
++    }
++    float re = std::hypot(x - 8.5f, y - 27.5f); // the other end, a ring
++    if (re < 4.3f)
++        return re > 1.8f;
++    return ucSegmentDistance(x, y, 8.5f, 27.5f, hx, hy) < 2.4f; // the handle
++}
++
+ /**
+  * @brief Initialize all screens and apply customizations
+  *
+@@ -32839,24 +32856,25 @@
+     apply_custom_layout();
+     createLovedOnesButton();
+     createNotesButton();
+-    createQrButton();
+     createCalculatorButton();
+     createCurrencyButton();
+     createUnitButton();
+     createTimerButton();
+     createStopwatchButton();
+     createAlarmButton();
++    // the utilities, the SD card shown elsewhere or copied to a USB stick, the games, and the tools for
++    // cryptography, each in a folder
++    static lv_image_dsc_t utilitiesIcon, fileTransferIcon, gamesIcon, cryptoIcon;
++    beginAppFolder(&utilitiesFolder, shapeIcon(utilitiesIcon, utilitiesIconShape), _("Utilities"));
++    createQrButton();
+     createGpsLoggerButton();
+     createKeyCopierButton();
+     createPianoTile();
+-    // the SD card shown elsewhere or copied to a USB stick, the games, and the tools for cryptography,
+-    // each in a folder
+-    static lv_image_dsc_t fileTransferIcon, gamesIcon, cryptoIcon;
++    static lv_image_dsc_t btKeyboardIcon;
++    createAppTile(shapeIcon(btKeyboardIcon, btKeyboardIconShape), _("BT keyboard"), btKeyboardOpen);
+     beginAppFolder(&fileTransferFolder, shapeIcon(fileTransferIcon, fileTransferIconShape), _("File transfer"));
+     createWuiButton();
+     createBtFilesButton();
+-    static lv_image_dsc_t btKeyboardIcon;
+-    createAppTile(shapeIcon(btKeyboardIcon, btKeyboardIconShape), _("BT keyboard"), btKeyboardOpen);
+     createUsbSdTile();
+     createUsbCopyButton();
+     beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
