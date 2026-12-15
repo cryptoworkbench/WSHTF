@@ -25,7 +25,7 @@
 +
 +// time sync with the phone over Bluetooth: a row below "Date & Time" in the settings, and a pop-up
 +// when the phone sends its time while the clock isn't set at all
-+static const int64_t phoneTimeTolerance = 30; // seconds the clocks may differ and still be in sync
++static const int64_t phoneTimeTolerance = 5; // seconds the clocks may differ and still be in sync
 +static struct {
 +    lv_obj_t *button;
 +    lv_obj_t *label;
