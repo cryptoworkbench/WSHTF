@@ -12,6 +12,7 @@
 #include <BLEUtils.h>
 #include <atomic>
 #include <climits>
+#include <esp_heap_caps.h>
 #include <esp_mac.h>
 
 namespace
@@ -24,27 +25,76 @@ constexpr char DEVICE_NAME[] = "T-Deck Keyboard";
 
 BLEServer *server;
 BLECharacteristic *inputReport;
+constexpr int SLOTS = 2; // CONFIG_BT_NIMBLE_MAX_CONNECTIONS (t-deck platformio.ini)
 std::atomic<bool> connected{false};
 std::atomic<uint32_t> connections{0}; // live links
 std::atomic<bool> failed{false};
-std::atomic<uint16_t> connectionHandle{BLE_HS_CONN_HANDLE_NONE};
+// The handle of the link using slot i. Every slot advertises as "T-Deck Keyboard": both links share
+// one address, and a computer renames its entry to whatever that address advertises
+uint16_t slotHandle[SLOTS] = {BLE_HS_CONN_HANDLE_NONE, BLE_HS_CONN_HANDLE_NONE};
+// Advertising is never touched from the GAP callbacks (that broke the link being set up):
+// they only ask for it, and the Runtime thread does it once readvertiseAt has passed
+std::atomic<bool> readvertise{false};
+std::atomic<uint32_t> readvertiseAt{0};
+
+void askReadvertise(uint32_t delayMs)
+{
+    readvertiseAt = millis() + delayMs;
+    readvertise = true;
+}
+
+int freeSlot()
+{
+    for (int i = 0; i < SLOTS; i++)
+        if (slotHandle[i] == BLE_HS_CONN_HANDLE_NONE)
+            return i;
+    return -1;
+}
+
+void clearSlots()
+{
+    for (int i = 0; i < SLOTS; i++)
+        slotHandle[i] = BLE_HS_CONN_HANDLE_NONE;
+    connections = 0;
+    connected = false;
+}
+
+// Advertise for the next computer while a slot is free, not at all when every slot is taken
+void advertiseNext()
+{
+    auto *adv = BLEDevice::getAdvertising();
+    adv->stop();
+    int slot = freeSlot();
+    if (slot < 0)
+        return;
+    if (!adv->start())
+        LOG_WARN("T-Deck HID: advertising for link %d failed", slot + 1);
+    else
+        LOG_INFO("T-Deck HID: advertising for link %d", slot + 1);
+}
 
 class Callbacks : public BLEServerCallbacks
 {
     void onConnect(BLEServer *, ble_gap_conn_desc *desc) override
     {
-        connectionHandle = desc->conn_handle;
+        int slot = freeSlot();
+        if (slot >= 0)
+            slotHandle[slot] = desc->conn_handle;
         connected = true;
         ++connections;
+        LOG_INFO("T-Deck HID: connected as link %d, %u now", slot + 1, (unsigned)connections);
+        // for the next computer, once this link is up: 3 s after encryption, or after 10 s without it
+        askReadvertise(10000);
     }
     void onDisconnect(BLEServer *, ble_gap_conn_desc *desc) override
     {
         if (connections > 0)
             --connections;
         connected = connections > 0;
-        if (desc && desc->conn_handle == connectionHandle)
-            connectionHandle = BLE_HS_CONN_HANDLE_NONE;
-        BLEDevice::startAdvertising();
+        for (int i = 0; desc && i < SLOTS; i++)
+            if (slotHandle[i] == desc->conn_handle)
+                slotHandle[i] = BLE_HS_CONN_HANDLE_NONE;
+        askReadvertise(300);
     }
 };
 
@@ -59,9 +109,11 @@ class SecurityCallbacks : public BLESecurityCallbacks
     {
         bool ok = status == 0 && desc && desc->sec_state.encrypted;
         failed = !ok;
-        if (ok)
+        if (ok) {
             LOG_INFO("T-Deck HID: link encrypted, bonded=%d", desc->sec_state.bonded);
-        else
+            if (readvertise)
+                askReadvertise(3000);
+        } else
             LOG_WARN("T-Deck HID: pairing/encryption failed, status=%d", status);
     }
 };
@@ -122,8 +174,8 @@ class Runtime final : public concurrency::OSThread
             LOG_INFO("T-Deck HID: NimBLE initialized; heap=%u", (unsigned)ESP.getFreeHeap());
             if (!useKeyboardAddress())
                 LOG_WARN("T-Deck HID: own address not set, using the public one");
-            connections = 0;
-            connected = false;
+            clearSlots();
+            readvertise = false;
             failed = false;
             static SecurityCallbacks securityCallbacks;
             BLEDevice::setSecurityCallbacks(&securityCallbacks);
@@ -160,8 +212,12 @@ class Runtime final : public concurrency::OSThread
                 return INT32_MAX;
             }
             LOG_INFO("T-Deck HID: GATT service started; heap=%u", (unsigned)ESP.getFreeHeap());
+            LOG_INFO("T-Deck HID: before advertising; internal free=%u largest=%u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
             auto *adv = BLEDevice::getAdvertising();
             adv->addServiceUUID(HID_SERVICE);
+            adv->setName(DEVICE_NAME);
             if (!adv->start()) {
                 LOG_ERROR("T-Deck HID: advertising start failed");
                 shutdownStack();
@@ -173,17 +229,27 @@ class Runtime final : public concurrency::OSThread
             }
             LOG_INFO("T-Deck HID: advertising; heap=%u", (unsigned)ESP.getFreeHeap());
             state = 2;
+            return 250;
+        } else if (state == 2) {
+            if (readvertise && (int32_t)(millis() - readvertiseAt.load()) >= 0) {
+                readvertise = false;
+                advertiseNext();
+            }
+            return 250;
         } else if (state == 3) {
+            readvertise = false;
             if (connected && server) {
-                server->disconnect(connectionHandle.load());
-                for (uint8_t wait = 0; wait < 20 && connected; ++wait)
+                BLEDevice::getAdvertising()->stop();
+                for (int i = 0; i < SLOTS; i++)
+                    if (slotHandle[i] != BLE_HS_CONN_HANDLE_NONE)
+                        server->disconnect(slotHandle[i]);
+                for (uint8_t wait = 0; wait < 30 && connected; ++wait)
                     delay(10);
             }
             shutdownStack();
             server = nullptr;
             inputReport = nullptr;
-            connected = false;
-            connections = 0;
+            clearSlots();
             esp32BluetoothReturn();
             state = 0;
         }
@@ -347,6 +413,10 @@ bool pairingFailed()
 {
     return failed;
 }
+const char *advertisedName()
+{
+    return freeSlot() < 0 ? "" : DEVICE_NAME;
+}
 void sendKey(uint32_t key)
 {
     if (!connected || !inputReport)
@@ -386,6 +456,10 @@ uint32_t connectionCount()
 bool pairingFailed()
 {
     return false;
+}
+const char *advertisedName()
+{
+    return "T-Deck Keyboard";
 }
 void sendKey(uint32_t) {}
 } // namespace TDeckBluetoothKeyboard

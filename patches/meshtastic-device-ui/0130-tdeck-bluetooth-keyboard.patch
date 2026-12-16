@@ -22,7 +22,7 @@
          TFTView_320x240::lovedOnesKey(indev, key) ||
          TFTView_320x240::notesKey(indev, key) || TFTView_320x240::usbCopyKey(indev, key) ||
          TFTView_320x240::wuiKey(indev, key) || TFTView_320x240::btFilesKey(indev, key))
-@@ -27510,6 +27514,114 @@
+@@ -27510,6 +27514,120 @@
      return ucSegmentDistance(x, y, 17, 32, 25, 25) < line || ucSegmentDistance(x, y, 25, 25, 10, 11) < line;
  }
  
@@ -59,8 +59,14 @@
 +                         TDeckBluetoothKeyboard::isConnected() ? "Connected - type on the T-Deck" :
 +                         TDeckBluetoothKeyboard::isActive() ? "Pair from Bluetooth settings" : "Starting Bluetooth...";
 +    lv_label_set_text(btKeyboardStatus, status);
-+    const char *hint = failed ? "Remove T-Deck Keyboard on your phone or computer, then pair it again." :
-+                                "Select T-Deck Keyboard on your phone or computer.\nUse the Close button to exit.";
++    const char *name = TDeckBluetoothKeyboard::advertisedName();
++    char hint[112];
++    if (failed)
++        snprintf(hint, sizeof(hint), "Remove T-Deck Keyboard on your phone or computer, then pair it again.");
++    else if (!*name)
++        snprintf(hint, sizeof(hint), "Both connections are in use.\nUse the Close button to exit.");
++    else
++        snprintf(hint, sizeof(hint), "Select %s on your phone or computer.\nUse the Close button to exit.", name);
 +    if (strcmp(lv_label_get_text(btKeyboardHint), hint) != 0)
 +        lv_label_set_text(btKeyboardHint, hint);
 +}
@@ -137,7 +143,7 @@
  void TFTView_320x240::createBtFilesButton(void)
  {
      static lv_image_dsc_t icon;
-@@ -32743,6 +32855,8 @@
+@@ -32743,6 +32861,8 @@
      beginAppFolder(&fileTransferFolder, shapeIcon(fileTransferIcon, fileTransferIconShape), _("File transfer"));
      createWuiButton();
      createBtFilesButton();
