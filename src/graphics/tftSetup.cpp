@@ -1,8 +1,8 @@
 #if HAS_TFT
 
 #include "SPILock.h"
-#include <algorithm>
 #include "sleep.h"
+#include <algorithm>
 
 #include "api/PacketAPI.h"
 #include "comms/BtShare.h"
@@ -19,8 +19,8 @@
 #endif
 #include "util/ISpiLock.h"
 #ifdef VIEW_320x240
-#include "generated/ui_320x240/screens.h"
 #include "generated/ui_320x240/fonts.h"
+#include "generated/ui_320x240/screens.h"
 #include "graphics/view/TFT/BootSubtitle.h"
 #endif
 
@@ -404,10 +404,24 @@ void setPhoneLocation(void)
         phoneLocationSetter->request();
 }
 
-// our position for the GPS logger of the UI (a weak function there): false without a fix
+// our position for the GPS logger, the compass and the map's direction mode of the UI (a weak function
+// there): the GPS receiver's own fix, only while it has a lock; false otherwise. Not localPosition: that
+// also holds the fixed position, a location taken from the phone, our own broadcasts (cut to the channel's
+// position precision) and the last saved position while the GPS has no lock
 bool getGpsFix(int32_t *lat, int32_t *lon, int32_t *alt, uint32_t *time, uint32_t *sats)
 {
-    meshtastic_Position p = localPosition;
+    meshtastic_Position p = meshtastic_Position_init_default;
+#if !MESHTASTIC_EXCLUDE_GPS
+    if (gps && gps->hasLock()) {
+        // the GPS thread writes it while the UI task reads: again until two copies agree
+        for (int i = 0; i < 3; i++) {
+            p = gps->p;
+            meshtastic_Position again = gps->p;
+            if (again.latitude_i == p.latitude_i && again.longitude_i == p.longitude_i && again.timestamp == p.timestamp)
+                break;
+        }
+    }
+#endif
 #ifdef ARCH_PORTDUINO
     // to try the logger in the simulator: WSHTF_FAKE_GPS=lat,lon walks around that place
     static const char *fake = getenv("WSHTF_FAKE_GPS");
@@ -426,7 +440,7 @@ bool getGpsFix(int32_t *lat, int32_t *lon, int32_t *alt, uint32_t *time, uint32_
     *lat = p.latitude_i;
     *lon = p.longitude_i;
     *alt = p.altitude;
-    *time = p.timestamp ? p.timestamp : p.time;
+    *time = p.timestamp ? p.timestamp : p.time; // the GPS's own time of the fix
     *sats = p.sats_in_view;
     return true;
 }
@@ -858,7 +872,7 @@ void tftSetup(void)
 #ifdef ARCH_ESP32
         wuiBluetoothOff = new WuiBluetoothOff();
 #endif
-#if defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH && defined(CONFIG_BT_NIMBLE_ROLE_CENTRAL) &&                       \
+#if defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH && defined(CONFIG_BT_NIMBLE_ROLE_CENTRAL) &&                            \
     defined(CONFIG_BT_NIMBLE_ROLE_OBSERVER)
         bts::firmwareLink(); // the Bluetooth files app's radio; its thread made here, on the main task
 #endif
