@@ -1,0 +1,375 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -71,6 +71,10 @@
+     static bool lockKey(lv_indev_t *indev, uint32_t key);
+     // keyboard keys that move, zoom or pick the map directly, whatever has the focus; true when the key was used
+     static bool mapKey(lv_indev_t *indev, uint32_t key);
++    // direction mode of the map (V): the last two GPS fixes as dots with an arrow between them
++    static void setMapDirection(bool on);
++    static void updateMapDirection(bool newPoint);
++    static void mapDirectionDraw(lv_event_t *e);
+     // keyboard keys that zoom, move or toggle fullscreen in the loved ones viewer; true when the key was used
+     static bool lovedOnesKey(lv_indev_t *indev, uint32_t key);
+     // Notes (the little Vim) takes every key and the trackball while it's open; true when it did
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -32881,6 +32881,7 @@
+     CompassFix a, b;
+     uint32_t lastFixTime, lastFixMs, takenMs, sats;
+     lv_timer_t *timer;
++    bool mapShown; // the map's direction mode uses the same fixes
+ } compass;
+ 
+ static void loadCompassPrefs(void)
+@@ -32919,6 +32920,8 @@
+ // the two points the direction comes from, older first; false while there aren't two yet
+ static bool compassPoints(CompassFix &a, CompassFix &b)
+ {
++    if (compass.fromLogger != gpsLog.logging) // until the next tick
++        return false;
+     if (compass.fromLogger) {
+         if (gpsLog.newPoints < 2)
+             return false;
+@@ -33083,10 +33086,40 @@
+  * @brief once a second while open: follow the logger when it logs, else take our own fixes at our
+  *        interval (which we make the GPS update interval)
+  */
++// the compass or the map's direction mode uses the fixes
++static bool compassInUse(void)
++{
++    return compassOpen() || compass.mapShown;
++}
++
++// neither uses them any more: the configured GPS update interval again, unless the logger has its own
++static void releaseCompassFixes(void)
++{
++    if (compassInUse())
++        return;
++    if (compass.ownInterval && !gpsLog.logging && setGpsUpdateInterval)
++        setGpsUpdateInterval(0);
++    compass.ownInterval = false;
++}
++
++// the compass or the map's direction mode starts: fresh fixes of our own, or the logger's points
++static void startCompassFixes(void)
++{
++    if (compassInUse())
++        return; // the other one has them already
++    compass.count = 0;
++    compass.lastFixMs = 0;
++    compass.lastFixTime = 0;
++    compass.fromLogger = gpsLog.logging;
++    compass.ownInterval = false;
++}
++
+ static void compassTick(lv_timer_t *)
+ {
+-    if (!compassOpen())
++    if (!compassInUse())
+         return;
++    uint32_t before = compass.fromLogger ? gpsLog.newPoints : compass.count;
++    bool wasLogger = compass.fromLogger;
+     bool fromLogger = gpsLog.logging;
+     if (fromLogger != compass.fromLogger) {
+         if (!fromLogger && gpsLog.newPoints >= 2) {
+@@ -33122,6 +33155,8 @@
+         }
+     }
+     updateCompass();
++    if (compass.mapShown)
++        TFTView_320x240::updateMapDirection(wasLogger != fromLogger || before != (fromLogger ? gpsLog.newPoints : compass.count));
+ }
+ 
+ static void showCompassPoints(bool show)
+@@ -33140,10 +33175,7 @@
+ {
+     lv_obj_add_flag(compass.pointsView, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_flag(compass.panel, LV_OBJ_FLAG_HIDDEN);
+-    // the configured GPS update interval again, unless the logger has its own
+-    if (compass.ownInterval && !gpsLog.logging && setGpsUpdateInterval)
+-        setGpsUpdateInterval(0);
+-    compass.ownInterval = false;
++    releaseCompassFixes();
+     lv_group_focus_obj(compass.button);
+ }
+ 
+@@ -33332,22 +33364,19 @@
+     lv_obj_add_flag(view, LV_OBJ_FLAG_HIDDEN);
+ 
+     compass.chain = {compass.minus, compass.plus, compass.close, compass.pointsButton};
+-    compass.timer = lv_timer_create(compassTick, 1000, NULL);
+ }
+ 
+ static void createCompassTile(void)
+ {
+     static lv_image_dsc_t icon;
+     loadCompassPrefs();
++    compass.timer = lv_timer_create(compassTick, 1000, NULL); // also for the map's direction mode
+     compass.button = createAppTile(shapeIcon(icon, compassIconShape), _("Compass"), [](lv_event_t *) {
+         if (!compass.panel)
+             createCompass();
+-        // fresh fixes of our own each time; while the logger logs, its points
+-        compass.count = 0;
+-        compass.lastFixMs = 0;
+-        compass.lastFixTime = 0;
+-        compass.fromLogger = gpsLog.logging;
+-        compass.ownInterval = false;
++        // fresh fixes of our own each time (unless the map's direction mode has them); while the logger
++        // logs, its points
++        startCompassFixes();
+         lv_obj_add_flag(compass.pointsView, LV_OBJ_FLAG_HIDDEN);
+         lv_obj_clear_flag(compass.panel, LV_OBJ_FLAG_HIDDEN);
+         lv_obj_move_foreground(compass.panel);
+@@ -36261,6 +36290,11 @@
+     }
+     if (!gui || !gui->map || gui->activePanel != objects.map_panel || gui->activeSettings != eNone || screenLocked)
+         return false;
++    // Esc ends the direction mode first
++    if (key == LV_KEY_ESC && compass.mapShown) {
++        setMapDirection(false);
++        return true;
++    }
+     // the keys stay letters in the button menu and the map's URL field, and in the map menu all but M B T R F P O I U
+     // do
+     lv_group_t *group = lv_indev_get_group(indev);
+@@ -36317,6 +36351,11 @@
+         gui->openHaloEditor();
+         return true;
+     }
++    // V shows or hides the direction from the last two GPS fixes (as the compass does)
++    if (key == 'v' || key == 'V') {
++        setMapDirection(!compass.mapShown);
++        return true;
++    }
+     if (key == 'r' || key == 'R' || key == 'f' || key == 'F') {
+         const bool wider = key == 'r' || key == 'R';
+         gui->setTransparentRange(wider ? 8 : -8);
+@@ -39561,6 +39600,211 @@
+     lv_obj_t *button, *bar, *label, *set, *off, *cancel;
+ } mapPin;
+ 
++// direction mode of the map: V shows the last two GPS fixes (the compass's, see there) as dots, the older
++// one white, the newer one red, with an arrow from the older to the newer, and a bar at the bottom left
++// with the direction and the close button; V again, Esc or the close button ends it
++
++static struct {
++    lv_obj_t *bar, *label, *close;
++} mapDir;
++
++static lv_obj_t *mapDirBar(void)
++{
++    if (mapDir.bar)
++        return mapDir.bar;
++    lv_obj_t *bar = mapDir.bar = lv_obj_create(objects.map_panel);
++    add_style_panel_style(bar);
++    lv_obj_set_size(bar, 210, 48);
++    lv_obj_set_align(bar, LV_ALIGN_BOTTOM_LEFT);
++    lv_obj_set_style_pad_all(bar, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(bar, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(bar, 220, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_clear_flag(bar, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE));
++    lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
++    mapDir.label = lv_label_create(bar);
++    lv_obj_set_width(mapDir.label, 210 - 8 - 2 - 34 - 4);
++    lv_label_set_long_mode(mapDir.label, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_font(mapDir.label, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(mapDir.label, 2, 1);
++    lv_obj_t *b = mapDir.close = lv_btn_create(bar);
++    lv_obj_set_size(b, 34, 34);
++    lv_obj_set_align(b, LV_ALIGN_RIGHT_MID);
++    lv_obj_set_style_bg_color(b, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(b, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(b, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(b, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(b, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(b, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_clear_flag(b, LV_OBJ_FLAG_GESTURE_BUBBLE);
++    lv_obj_t *l = lv_label_create(b);
++    lv_label_set_text(l, "X");
++    lv_obj_center(l);
++    lv_obj_add_event_cb(b, [](lv_event_t *) { TFTView_320x240::setMapDirection(false); }, LV_EVENT_CLICKED, NULL);
++    return bar;
++}
++
++// where a point is on the map panel's screen
++static void mapDirScreen(MapPanel *map, const CompassFix &f, int32_t &x, int32_t &y)
++{
++    lv_area_t area;
++    lv_obj_get_coords(objects.raw_map_panel, &area);
++    int32_t originX, originY;
++    map->getOrigin(originX, originY);
++    uint64_t world = (uint64_t)MapTileSettings::getTileSize() << MapTileSettings::getZoomLevel();
++    uint32_t mx, my;
++    toMercator(f.lat, f.lon, mx, my);
++    x = (int32_t)(((uint64_t)mx * world) >> 32) - originX + area.x1;
++    y = (int32_t)(((uint64_t)my * world) >> 32) - originY + area.y1;
++}
++
++void TFTView_320x240::setMapDirection(bool on)
++{
++    if (!gui || !gui->map || on == compass.mapShown)
++        return;
++    mapDirBar();
++    if (on) {
++        if (mapPin.on)
++            gui->setMapPinMode(false);
++        startCompassFixes();
++        compass.mapShown = true;
++        lv_obj_clear_flag(mapDir.bar, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_move_foreground(mapDir.bar);
++        lv_obj_add_flag(objects.map_location_label, LV_OBJ_FLAG_HIDDEN);
++        lv_group_add_obj(lv_group_get_default(), mapDir.close);
++        compassTick(nullptr);
++        updateMapDirection(true);
++    } else {
++        compass.mapShown = false;
++        releaseCompassFixes();
++        lv_group_remove_obj(mapDir.close);
++        lv_obj_add_flag(mapDir.bar, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_clear_flag(objects.map_location_label, LV_OBJ_FLAG_HIDDEN);
++    }
++    lv_obj_invalidate(objects.raw_map_panel);
++}
++
++/**
++ * @brief the bar's text, and the map redrawn; with a new point the map moves to it when it's off the map
++ *        (or near its edge)
++ */
++void TFTView_320x240::updateMapDirection(bool newPoint)
++{
++    if (!compass.mapShown || !gui || !gui->map)
++        return;
++    CompassFix a, b;
++    bool have = compassPoints(a, b);
++    char buf[120];
++    if (gpsOff() && !have) {
++        lv_snprintf(buf, sizeof(buf), "%s", _("GPS is off"));
++    } else if (!have) {
++        uint32_t n = compass.fromLogger ? gpsLog.newPoints : compass.count;
++        lv_snprintf(buf, sizeof(buf), "%s %u/2\n%s %s", _("Waiting for GPS fixes"), (unsigned)std::min<uint32_t>(n, 2), _("every"),
++                    _(gpsIntervals[compass.fromLogger ? gpsLog.interval : compass.interval].name));
++    } else {
++        float degrees = 0, north, east;
++        char dist[16];
++        bool moved = compassBearing(a, b, degrees, north, east);
++        compassMeters(std::hypot(north, east), dist, sizeof(dist));
++        size_t len = moved ? snprintf(buf, sizeof(buf), "%s %.0f\xc2\xb0 %s, %s", _("Direction"), degrees, compassCardinal(degrees), dist)
++                           : snprintf(buf, sizeof(buf), "%s", _("Not moving"));
++        snprintf(buf + len, sizeof(buf) - len, "\n%s %s%s", _("every"), _(gpsIntervals[compass.fromLogger ? gpsLog.interval : compass.interval].name),
++                 compass.fromLogger ? _(", GPS logger") : "");
++    }
++    if (strcmp(lv_label_get_text(mapDir.label), buf))
++        lv_label_set_text(mapDir.label, buf);
++
++    CompassFix last;
++    bool any = have;
++    if (have)
++        last = b;
++    else if (!compass.fromLogger && compass.count == 1)
++        last = compass.b, any = true;
++    else if (compass.fromLogger && gpsLog.newPoints == 1)
++        last = {gpsLog.lastLat, gpsLog.lastLon, gpsLog.lastTime}, any = true;
++    if (newPoint && any) {
++        lv_area_t area;
++        lv_obj_get_coords(objects.raw_map_panel, &area);
++        int32_t x, y;
++        mapDirScreen(gui->map, last, x, y);
++        if (x < area.x1 + 30 || x > area.x2 - 30 || y < area.y1 + 30 || y > area.y2 - 60) {
++            gui->map->setScrolledPosition(last.lat * 1e-7f, last.lon * 1e-7f);
++            gui->updateLocationMap(gui->map->getObjectsOnMap());
++        }
++    }
++    lv_obj_invalidate(objects.raw_map_panel);
++}
++
++/**
++ * @brief the two dots and the arrow between them; when they're closer than the arrow's head on the screen
++ *        (zoomed out), a thin line from the newer dot on shows the direction
++ */
++void TFTView_320x240::mapDirectionDraw(lv_event_t *e)
++{
++    if (!compass.mapShown || !gui || !gui->map)
++        return;
++    CompassFix a, b;
++    bool have = compassPoints(a, b);
++    if (!have) {
++        if (!compass.fromLogger && compass.count == 1)
++            b = compass.b;
++        else if (compass.fromLogger && gpsLog.newPoints == 1)
++            b = {gpsLog.lastLat, gpsLog.lastLon, gpsLog.lastTime};
++        else
++            return;
++    }
++    lv_layer_t *layer = lv_event_get_layer(e);
++    int32_t ax = 0, ay = 0, bx, by;
++    mapDirScreen(gui->map, b, bx, by);
++    lv_draw_rect_dsc_t dot;
++    lv_draw_rect_dsc_init(&dot);
++    dot.radius = LV_RADIUS_CIRCLE;
++    dot.border_width = 2;
++    dot.border_color = lv_color_hex(0xff202020);
++    if (have) {
++        mapDirScreen(gui->map, a, ax, ay);
++        float dx = bx - ax, dy = by - ay, len = std::sqrt(dx * dx + dy * dy);
++        float degrees, north, east;
++        if (compassBearing(a, b, degrees, north, east)) {
++            // the map is conformal: on the screen the direction is the bearing (also when the dots overlap)
++            float rad = degrees * (float)M_PI / 180, ux = std::sin(rad), uy = -std::cos(rad);
++            if (len >= 26) {
++                ux = dx / len;
++                uy = dy / len;
++            }
++            lv_draw_line_dsc_t line;
++            lv_draw_line_dsc_init(&line);
++            line.color = lv_color_hex(0xff1565c0);
++            line.width = 3;
++            line.round_start = 1;
++            line.round_end = 1;
++            lv_draw_triangle_dsc_t head;
++            lv_draw_triangle_dsc_init(&head);
++            head.color = line.color;
++            head.opa = LV_OPA_COVER;
++            // from the older dot to the newer one, the head ending at its edge; when they're too close for
++            // that, a thinner arrow from the newer dot on
++            bool shortArrow = len < 26;
++            float fromX = shortArrow ? bx + ux * 7 : ax + ux * 6, fromY = shortArrow ? by + uy * 7 : ay + uy * 6;
++            float tipX = shortArrow ? bx + ux * 21 : bx - ux * 7, tipY = shortArrow ? by + uy * 21 : by - uy * 7;
++            if (shortArrow)
++                line.width = 2;
++            line.p1 = {(lv_value_precise_t)fromX, (lv_value_precise_t)fromY};
++            line.p2 = {(lv_value_precise_t)(tipX - ux * 10), (lv_value_precise_t)(tipY - uy * 10)};
++            lv_draw_line(layer, &line);
++            head.p[0] = {(lv_value_precise_t)tipX, (lv_value_precise_t)tipY};
++            head.p[1] = {(lv_value_precise_t)(tipX - ux * 12 - uy * 6), (lv_value_precise_t)(tipY - uy * 12 + ux * 6)};
++            head.p[2] = {(lv_value_precise_t)(tipX - ux * 12 + uy * 6), (lv_value_precise_t)(tipY - uy * 12 - ux * 6)};
++            lv_draw_triangle(layer, &head);
++        }
++        dot.bg_color = lv_color_hex(0xffffffff);
++        lv_area_t da = {ax - 5, ay - 5, ax + 5, ay + 5};
++        lv_draw_rect(layer, &dot, &da);
++    }
++    dot.bg_color = lv_color_hex(0xffe53935);
++    lv_area_t db = {bx - 6, by - 6, bx + 6, by + 6};
++    lv_draw_rect(layer, &dot, &db);
++}
++
+ // the pin, in a 24 x 24 design: a round head with a hole, on a point at the bottom middle
+ static bool mapPinShape(float x, float y)
+ {
+@@ -39681,6 +39925,8 @@
+ {
+     mapPin.on = on;
+     if (on) {
++        if (compass.mapShown)
++            setMapDirection(false);
+         lv_obj_set_state(objects.gps_lock_button, LV_STATE_CHECKED, false);
+         map->setLocked(false);
+         if (hasPosition)
+@@ -39894,6 +40140,7 @@
+         map->setHomeLocationImage(objects.home_location_image);
+         lv_obj_add_event_cb(objects.raw_map_panel, ui_event_gps_overlay, LV_EVENT_DRAW_POST, NULL);
+         createMapPin();
++        lv_obj_add_event_cb(objects.raw_map_panel, mapDirectionDraw, LV_EVENT_DRAW_POST, NULL);
+         lv_obj_add_flag(objects.home_location_image, LV_OBJ_FLAG_CLICKABLE);
+         lv_obj_add_event_cb(objects.home_location_image, ui_event_mapNodeButton, LV_EVENT_CLICKED, (void *)ownNode);
+ 
