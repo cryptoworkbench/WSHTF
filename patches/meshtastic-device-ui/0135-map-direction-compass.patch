@@ -1,0 +1,201 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -36222,6 +36222,11 @@
+ /**
+  * @brief switch the map key handling between panning, zooming and navigating the map buttons
+  */
++// the small compass of the map's direction mode (see there)
++static bool mapDirMiniShown(void);
++static void setMapDirMini(bool on);
++static void placeMapDirRose(void);
++
+ void TFTView_320x240::setMapInputState(input_policy::FocusSemantic semantic)
+ {
+     const auto previous = input_policy::InputContextState::instance().getSnapshot().focusSemantic;
+@@ -36250,6 +36255,7 @@
+         lv_obj_remove_state(objects.nav_button, LV_STATE_FOCUS_KEY);
+     }
+     input_policy::InputContextState::instance().setFocusSemantic(semantic);
++    placeMapDirRose();
+ }
+ 
+ void TFTView_320x240::showMapControls(bool show)
+@@ -36266,6 +36272,7 @@
+     lv_obj_set_flag(objects.arrow_down_button, LV_OBJ_FLAG_HIDDEN, !show);
+     if (!show)
+         lv_obj_add_flag(objects.zoom_slider, LV_OBJ_FLAG_HIDDEN);
++    placeMapDirRose();
+ }
+ 
+ /**
+@@ -36351,9 +36358,14 @@
+         gui->openHaloEditor();
+         return true;
+     }
+-    // V shows or hides the direction from the last two GPS fixes (as the compass does)
++    // V cycles: direction mode with the small compass, direction mode without it, off
+     if (key == 'v' || key == 'V') {
+-        setMapDirection(!compass.mapShown);
++        if (!compass.mapShown)
++            setMapDirection(true);
++        else if (mapDirMiniShown())
++            setMapDirMini(false);
++        else
++            setMapDirection(false);
+         return true;
+     }
+     if (key == 'r' || key == 'R' || key == 'f' || key == 'F') {
+@@ -39601,13 +39613,119 @@
+ } mapPin;
+ 
+ // direction mode of the map: V shows the last two GPS fixes (the compass's, see there) as dots, the older
+-// one white, the newer one red, with an arrow from the older to the newer, and a bar at the bottom left
+-// with the direction and the close button; V again, Esc or the close button ends it
++// one white, the newer one red, with an arrow from the older to the newer, a bar at the bottom left with
++// the direction and the close button, and a small live compass at the bottom right; V again hides the small
++// compass, and V a third time, Esc or the close button ends the mode
+ 
+ static struct {
+     lv_obj_t *bar, *label, *close;
++    // the small compass
++    bool mini;
++    lv_obj_t *rose, *needle, *tail, *head;
++    lv_point_precise_t needlePts[2], tailPts[2], headPts[3];
+ } mapDir;
+ 
++static const int32_t mapDirRoseSize = 66;
++
++static lv_obj_t *mapDirRose(void)
++{
++    if (mapDir.rose)
++        return mapDir.rose;
++    const int32_t size = mapDirRoseSize;
++    lv_obj_t *rose = mapDir.rose = lv_obj_create(objects.map_panel);
++    lv_obj_remove_style_all(rose);
++    lv_obj_set_size(rose, size, size);
++    lv_obj_align(rose, LV_ALIGN_BOTTOM_RIGHT, -4, -4);
++    lv_obj_remove_flag(rose, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++    lv_obj_add_flag(rose, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_t *ring = lv_obj_create(rose);
++    lv_obj_remove_style_all(ring);
++    lv_obj_set_size(ring, size, size);
++    lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(ring, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(ring, lv_color_hex(0xff909090), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(ring, lv_color_hex(0xff202020), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(ring, 220, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_remove_flag(ring, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++    static const struct {
++        const char *name;
++        lv_align_t align;
++        int32_t x, y;
++    } letters[] = {{"N", LV_ALIGN_TOP_MID, 0, 2}, {"E", LV_ALIGN_RIGHT_MID, -4, 0}, {"S", LV_ALIGN_BOTTOM_MID, 0, -2}, {"W", LV_ALIGN_LEFT_MID, 4, 0}};
++    for (auto &l : letters) {
++        lv_obj_t *label = lv_label_create(rose);
++        lv_label_set_text(label, l.name);
++        lv_obj_set_style_text_font(label, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(label, lv_color_hex(l.name[0] == 'N' ? 0xffe53935 : 0xffd0d0d0), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_align(label, l.align, l.x, l.y);
++    }
++    auto line = [rose, size](uint32_t color) {
++        lv_obj_t *obj = lv_line_create(rose);
++        lv_obj_set_pos(obj, 0, 0);
++        lv_obj_set_size(obj, size, size);
++        lv_obj_set_style_line_color(obj, lv_color_hex(color), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_line_width(obj, 3, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_line_rounded(obj, true, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
++        return obj;
++    };
++    mapDir.tail = line(0xff909090);
++    mapDir.needle = line(0xffe53935);
++    mapDir.head = line(0xffe53935);
++    lv_obj_t *hub = lv_obj_create(rose);
++    lv_obj_remove_style_all(hub);
++    lv_obj_set_size(hub, 6, 6);
++    lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(hub, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(hub, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_center(hub);
++    return rose;
++}
++
++// the small compass's needle (as the compass app's): red toward the direction, gray behind; hidden without one
++static void setMapDirNeedle(bool shown, float degrees)
++{
++    float c = mapDirRoseSize / 2.0f, len = c - 12, rad = degrees * (float)M_PI / 180;
++    float dx = std::sin(rad), dy = -std::cos(rad);
++    mapDir.needlePts[0] = {(lv_value_precise_t)c, (lv_value_precise_t)c};
++    mapDir.needlePts[1] = {(lv_value_precise_t)(c + dx * len), (lv_value_precise_t)(c + dy * len)};
++    mapDir.tailPts[0] = mapDir.needlePts[0];
++    mapDir.tailPts[1] = {(lv_value_precise_t)(c - dx * len * 0.6f), (lv_value_precise_t)(c - dy * len * 0.6f)};
++    float hx = c + dx * (len - 8), hy = c + dy * (len - 8); // the arrow head's base
++    mapDir.headPts[0] = {(lv_value_precise_t)(hx - dy * 5), (lv_value_precise_t)(hy + dx * 5)};
++    mapDir.headPts[1] = mapDir.needlePts[1];
++    mapDir.headPts[2] = {(lv_value_precise_t)(hx + dy * 5), (lv_value_precise_t)(hy - dx * 5)};
++    lv_line_set_points(mapDir.needle, mapDir.needlePts, 2);
++    lv_line_set_points(mapDir.tail, mapDir.tailPts, 2);
++    lv_line_set_points(mapDir.head, mapDir.headPts, 3);
++    for (lv_obj_t *obj : {mapDir.needle, mapDir.tail, mapDir.head})
++        lv_obj_set_flag(obj, LV_OBJ_FLAG_HIDDEN, !shown);
++}
++
++static bool mapDirMiniShown(void)
++{
++    return compass.mapShown && mapDir.mini;
++}
++
++// shown while wanted, but not over the map's navigation buttons (they're at the bottom right too)
++static void placeMapDirRose(void)
++{
++    if (!mapDir.rose)
++        return;
++    bool shown = mapDirMiniShown() && lv_obj_has_flag(objects.navigation_panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_set_flag(mapDir.rose, LV_OBJ_FLAG_HIDDEN, !shown);
++    if (shown)
++        lv_obj_move_foreground(mapDir.rose);
++}
++
++static void setMapDirMini(bool on)
++{
++    mapDirRose();
++    mapDir.mini = on;
++    placeMapDirRose();
++    TFTView_320x240::updateMapDirection(false);
++}
++
+ static lv_obj_t *mapDirBar(void)
+ {
+     if (mapDir.bar)
+@@ -39667,6 +39785,9 @@
+             gui->setMapPinMode(false);
+         startCompassFixes();
+         compass.mapShown = true;
++        mapDir.mini = true;
++        mapDirRose();
++        placeMapDirRose();
+         lv_obj_clear_flag(mapDir.bar, LV_OBJ_FLAG_HIDDEN);
+         lv_obj_move_foreground(mapDir.bar);
+         lv_obj_add_flag(objects.map_location_label, LV_OBJ_FLAG_HIDDEN);
+@@ -39675,6 +39796,7 @@
+         updateMapDirection(true);
+     } else {
+         compass.mapShown = false;
++        placeMapDirRose();
+         releaseCompassFixes();
+         lv_group_remove_obj(mapDir.close);
+         lv_obj_add_flag(mapDir.bar, LV_OBJ_FLAG_HIDDEN);
+@@ -39694,6 +39816,13 @@
+     CompassFix a, b;
+     bool have = compassPoints(a, b);
+     char buf[120];
++    {
++        float degrees = 0, north, east;
++        bool moved = have && compassBearing(a, b, degrees, north, east);
++        if (mapDir.rose)
++            setMapDirNeedle(moved, degrees);
++        placeMapDirRose();
++    }
+     if (gpsOff() && !have) {
+         lv_snprintf(buf, sizeof(buf), "%s", _("GPS is off"));
+     } else if (!have) {
