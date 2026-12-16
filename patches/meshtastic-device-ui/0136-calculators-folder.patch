@@ -1,0 +1,54 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -33624,6 +33624,24 @@
+     return ucSegmentDistance(x, y, 8.5f, 27.5f, hx, hy) < 2.4f; // the handle
+ }
+ 
++// the calculators folder and its icon: the signs + - x = in a 2 x 2 grid
++static AppFolder calculatorsFolder;
++static bool calculatorsIconShape(float x, float y)
++{
++    constexpr float t = 1.4f, arm = 5.5f; // half a stroke's width, half a sign's size
++    float px = x - 10, py = y - 10; // plus, top left
++    if ((std::fabs(px) < t && std::fabs(py) < arm) || (std::fabs(py) < t && std::fabs(px) < arm))
++        return true;
++    float mx = x - 26, my = y - 10; // minus, top right
++    if (std::fabs(my) < t && std::fabs(mx) < arm)
++        return true;
++    float tx = x - 10, ty = y - 26; // times, bottom left
++    if ((std::fabs(tx - ty) < t * 1.414f || std::fabs(tx + ty) < t * 1.414f) && std::fabs(tx) < arm * 0.8f && std::fabs(ty) < arm * 0.8f)
++        return true;
++    float ex = x - 26, ey = y - 26; // equals, bottom right
++    return std::fabs(ex) < arm && (std::fabs(ey - 2.8f) < t || std::fabs(ey + 2.8f) < t);
++}
++
+ /**
+  * @brief Initialize all screens and apply customizations
+  *
+@@ -33637,10 +33655,16 @@
+     apply_custom_layout();
+     createLovedOnesButton();
+     createNotesButton();
++    // the calculators in a folder
++    static lv_image_dsc_t calculatorsIcon;
++    beginAppFolder(&calculatorsFolder, shapeIcon(calculatorsIcon, calculatorsIconShape), _("Calculators"));
+     createCalculatorButton();
+     createTrigTile();
+-    createCurrencyButton();
++    createModExpButton();
++    createModInvButton();
+     createUnitButton();
++    createCurrencyButton();
++    endAppFolder();
+     createTimerButton();
+     createStopwatchButton();
+     createAlarmButton();
+@@ -33675,8 +33699,6 @@
+     createBlocksTile();
+     createWarshipsTile();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
+-    createModExpButton();
+-    createModInvButton();
+     createEcdhButton();
+     createDhButton();
+     createRsaButton();
