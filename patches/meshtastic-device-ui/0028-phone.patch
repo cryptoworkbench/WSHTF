@@ -1,0 +1,555 @@
+diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
+index bf42d9a2f1ce0236e49788c2e8c4e86e49037f44..38141e33a03bcafb05949736ebf968a137cc3de2 100644
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -345,6 +345,14 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     void createBootText(void);
+     void showBootText(void);
+     void applyBootText(void);
++    void createPhoneTimeSync(void);
++    void updatePhoneTimeSync(void);
++    void showPhoneTimePopup(uint32_t phoneUtc, const char *tzdef);
++    void applyPhoneTime(void);
++    void createPhoneLocationSync(void);
++    void updatePhoneLocationSync(void);
++    void showPhoneLocationPopup(int32_t lat, int32_t lon);
++    void applyPhoneLocation(void);
+     void showPinKeyboard(void);
+     static void ui_event_pin_keyboard(lv_event_t *e);
+     static void ui_event_lock_cancel_button(lv_event_t *e);
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+index 227983a83eddc14a79f73866dce179f4fa8b97ec..d672a67f0a31284348606b2bd8b26b650e2ed837 100644
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -15226,6 +15226,411 @@ static void closeBootText(void)
+     lv_group_focus_obj(bootText.button);
+ }
+ 
++// time and location sync with the phone over Bluetooth: a row for each below "Date & Time" in the
++// settings, a pop-up when the phone sends its time while the clock isn't set at all, and one when it
++// sends a location that isn't ours
++
++// a pop-up over everything that asks about something from the phone: a question, the phone's time
++// or location, and No / Yes; Left / Right go between the buttons, Esc is No
++struct SyncPopup {
++    lv_obj_t *popup;
++    lv_obj_t *question;
++    lv_obj_t *value;
++    lv_obj_t *yes;
++    lv_obj_t *no;
++    lv_obj_t *focusBefore;
++};
++
++static bool syncPopupShown(const SyncPopup &p)
++{
++    return p.popup && !lv_obj_is_hidden(p.popup);
++}
++
++static void hideSyncPopup(SyncPopup &p)
++{
++    lv_obj_set_hidden(p.popup, true);
++    lv_obj_t *focused = lv_group_get_focused(lv_group_get_default());
++    if ((focused == p.yes || focused == p.no) && p.focusBefore)
++        lv_group_focus_obj(p.focusBefore);
++    p.focusBefore = nullptr;
++}
++
++/**
++ * @brief shows the pop-up (made the first time, with yesCb and noCb on its buttons, which hide it)
++ */
++static void showSyncPopup(SyncPopup &p, const char *question, const char *value, lv_event_cb_t yesCb, lv_event_cb_t noCb)
++{
++    if (!p.popup) {
++        lv_obj_t *popup = p.popup = lv_obj_create(lv_layer_top());
++        lv_obj_remove_style_all(popup);
++        lv_obj_set_size(popup, LV_PCT(100), LV_PCT(100));
++        lv_obj_set_style_bg_color(popup, lv_color_hex(0xff000000), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_opa(popup, LV_OPA_60, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_clickable(popup, true); // nothing below it can be touched
++        lv_obj_set_scrollable(popup, false);
++
++        lv_obj_t *panel = lv_obj_create(popup);
++        lv_obj_set_size(panel, 260, LV_SIZE_CONTENT);
++        lv_obj_center(panel);
++        lv_obj_set_scrollable(panel, false);
++        add_style_settings_panel_style(panel);
++        lv_obj_set_style_border_width(panel, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(panel, 12, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_color(panel, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_opa(panel, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_all(panel, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
++        lv_obj_set_flex_align(panel, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++        lv_obj_set_style_pad_row(panel, 8, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++        p.question = lv_label_create(panel);
++        lv_obj_set_width(p.question, LV_PCT(100));
++        lv_label_set_long_mode(p.question, LV_LABEL_LONG_WRAP);
++        lv_obj_set_style_text_align(p.question, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++        p.value = lv_label_create(panel);
++        lv_obj_set_style_text_font(p.value, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++        lv_obj_t *row = lv_obj_create(panel);
++        lv_obj_remove_style_all(row);
++        lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
++        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
++        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++
++        // keyboard: Left / Right go to the other button of the row (No, Yes), Esc is No
++        auto keyEvent = [](lv_event_t *e) {
++            uint32_t key = lv_event_get_key(e);
++            lv_obj_t *btn = lv_event_get_target_obj(e);
++            lv_obj_t *row = lv_obj_get_parent(btn);
++            if (key == LV_KEY_ESC) {
++                lv_obj_send_event(lv_obj_get_child(row, 0), LV_EVENT_CLICKED, NULL);
++            } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
++                lv_group_focus_obj(lv_obj_get_child(row, lv_obj_get_index(btn) ^ 1));
++            } else {
++                return;
++            }
++            lv_event_stop_processing(e);
++        };
++        auto button = [row, keyEvent](const char *text, lv_event_cb_t cb) {
++            lv_obj_t *btn = lv_btn_create(row);
++            lv_obj_set_size(btn, 80, 32);
++            lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++            lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++            lv_obj_t *label = lv_label_create(btn);
++            lv_label_set_text(label, text);
++            lv_obj_center(label);
++            lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++            lv_obj_add_event_cb(btn, keyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++            return btn;
++        };
++        p.no = button(_("No"), noCb);
++        p.yes = button(_("Yes"), yesCb);
++    }
++    lv_label_set_text(p.question, question);
++    lv_label_set_text(p.value, value);
++    p.focusBefore = lv_group_get_focused(lv_group_get_default());
++    lv_obj_set_hidden(p.popup, false);
++    lv_obj_move_foreground(p.popup);
++    lv_group_focus_obj(p.yes);
++    lv_disp_trig_activity(NULL); // the screen on
++}
++
++/**
++ * @brief a sync row in the settings below after: the "Update ..." button, or a text when in sync,
++ *        greyed out without the phone's time or location; onClick runs when it's a button
++ */
++static lv_obj_t *createSyncRow(lv_obj_t *after, lv_obj_t **label, lv_event_cb_t onClick)
++{
++    lv_obj_t *btn = lv_button_create(lv_obj_get_parent(after));
++    lv_obj_set_size(btn, LV_PCT(95), LV_SIZE_CONTENT);
++    add_style_settings_button_style(btn);
++    lv_obj_set_style_min_height(btn, 30, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_ver(btn, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_align(btn, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff4db270), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xff015114), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_move_to_index(btn, lv_obj_get_index(after) + 1);
++
++    *label = lv_label_create(btn);
++    lv_obj_set_size(*label, LV_PCT(100), LV_SIZE_CONTENT);
++    lv_label_set_long_mode(*label, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_color(*label, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_align(*label, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_align(*label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(*label, "");
++    lv_obj_add_event_cb(btn, onClick, LV_EVENT_CLICKED, NULL);
++    return btn;
++}
++
++/**
++ * @brief the sync row as it is now: state 0 no phone, 1 waiting for it, 2 with the phone's data
++ */
++static void updateSyncRow(lv_obj_t *btn, lv_obj_t *label, int state, bool canUpdate, const char *text)
++{
++    if (strcmp(lv_label_get_text(label), text) != 0)
++        lv_label_set_text(label, text);
++    lv_obj_set_state(btn, LV_STATE_DISABLED, state != 2);
++    lv_obj_set_state(label, LV_STATE_DISABLED, state != 2);
++    lv_obj_set_clickable(btn, canUpdate);
++}
++
++// the phone's time for the time sync; defined by the firmware (tftSetup.cpp), absent elsewhere:
++// the device's own time in *ourUtc (0 while it isn't set at all), and 0 without a phone connected
++// over Bluetooth, 1 while it hasn't sent its time yet, 2 with its time now, its time zone ("" if it
++// wrote none) and *seq raised by each new time from it
++int getPhoneTime(uint32_t *ourUtc, uint32_t *utc, char *tzdef, size_t tzdefSize, uint32_t *seq) __attribute__((weak));
++
++static const int64_t phoneTimeTolerance = 5; // seconds the clocks may differ and still be in sync
++static struct {
++    lv_obj_t *button;
++    lv_obj_t *label;
++    SyncPopup ask;
++    bool canUpdate;   // the row is the "Update ..." button now (not the in sync text)
++    uint32_t seenSeq; // the phone's last time that could ask with the pop-up
++} phoneSync;
++
++/**
++ * @brief the time utc as text in time zone tzdef ("" for the device's own)
++ */
++static void formatTimeInZone(uint32_t utc, const char *tzdef, char *buf, size_t size)
++{
++    const char *oldTz = getenv("TZ");
++    std::string restoreTz = oldTz ? oldTz : "";
++    if (*tzdef) {
++        setenv("TZ", tzdef, 1);
++        tzset();
++    }
++    time_t t = utc;
++    std::tm tm{};
++    localtime_r(&t, &tm);
++    strftime(buf, size, "%H:%M:%S  %d-%m-%Y", &tm);
++    if (*tzdef) {
++        if (oldTz)
++            setenv("TZ", restoreTz.c_str(), 1);
++        else
++            unsetenv("TZ");
++        tzset();
++    }
++}
++
++/**
++ * @brief "Time sync" entry below "Date & Time" in the settings: the "Update ..." button while the
++ *        clock differs from the phone's, a text when they're in sync, greyed out without the phone's time
++ */
++void TFTView_320x240::createPhoneTimeSync(void)
++{
++    phoneSync.button = createSyncRow(objects.basic_settings_timezone_button, &phoneSync.label, [](lv_event_t *e) {
++        if (phoneSync.canUpdate && THIS->activeSettings == eNone)
++            THIS->applyPhoneTime();
++    });
++    updatePhoneTimeSync();
++}
++
++/**
++ * @brief once a second: the time sync row as the phone's time is now, and the pop-up when a new time
++ *        from the phone comes in while the clock isn't set (not over the lock screen: it waits for that)
++ */
++void TFTView_320x240::updatePhoneTimeSync(void)
++{
++    if (!phoneSync.button)
++        return;
++    uint32_t now = 0, phoneUtc = 0, seq = 0;
++    char tzdef[sizeof(db.config.device.tzdef)] = "";
++    int state = getPhoneTime ? getPhoneTime(&now, &phoneUtc, tzdef, sizeof(tzdef), &seq) : 0;
++    bool inSync = state == 2 && VALID_TIME(now) && std::abs((int64_t)now - (int64_t)phoneUtc) <= phoneTimeTolerance &&
++                  (!*tzdef || strcmp(tzdef, db.config.device.tzdef) == 0);
++    phoneSync.canUpdate = state == 2 && !inSync;
++    updateSyncRow(phoneSync.button, phoneSync.label, state, phoneSync.canUpdate,
++                  state == 0   ? _("Time sync: no phone over Bluetooth")
++                  : state == 1 ? _("Time sync: waiting for the phone's time")
++                  : inSync     ? _("Time is in sync with the phone.")
++                               : _("Update internal time with Bluetooth connection"));
++
++    if (syncPopupShown(phoneSync.ask)) {
++        if (state != 2 || VALID_TIME(now)) { // the phone is gone, or the clock got set meanwhile
++            hideSyncPopup(phoneSync.ask);
++        } else {
++            char buf[32];
++            formatTimeInZone(phoneUtc, tzdef, buf, sizeof(buf));
++            lv_label_set_text(phoneSync.ask.value, buf);
++        }
++    } else if (state == 2 && seq != phoneSync.seenSeq && !screenLocked) {
++        phoneSync.seenSeq = seq;
++        if (!VALID_TIME(now))
++            showPhoneTimePopup(phoneUtc, tzdef);
++    }
++}
++
++/**
++ * @brief the pop-up over everything: set the clock (and the phone's time zone) from the phone? No / Yes
++ */
++void TFTView_320x240::showPhoneTimePopup(uint32_t phoneUtc, const char *tzdef)
++{
++    char buf[32];
++    formatTimeInZone(phoneUtc, tzdef, buf, sizeof(buf));
++    showSyncPopup(
++        phoneSync.ask, _("The time isn't set. Set it from the phone connected over Bluetooth?"), buf,
++        [](lv_event_t *e) {
++            hideSyncPopup(phoneSync.ask);
++            THIS->applyPhoneTime();
++        },
++        [](lv_event_t *e) { hideSyncPopup(phoneSync.ask); });
++}
++
++/**
++ * @brief set the clock to the phone's time, and the time zone to the phone's if it wrote one
++ */
++void TFTView_320x240::applyPhoneTime(void)
++{
++    uint32_t ourUtc = 0, utc = 0, seq = 0;
++    char tzdef[sizeof(db.config.device.tzdef)] = "";
++    if (!getPhoneTime || getPhoneTime(&ourUtc, &utc, tzdef, sizeof(tzdef), &seq) != 2)
++        return;
++    if (*tzdef && strcmp(tzdef, db.config.device.tzdef) != 0) {
++        meshtastic_Config_DeviceConfig &device = db.config.device;
++        strncpy(device.tzdef, tzdef, sizeof(device.tzdef) - 1);
++        device.tzdef[sizeof(device.tzdef) - 1] = '\0';
++        controller->sendConfig(meshtastic_Config_DeviceConfig{device}, ownNode);
++        setenv("TZ", tzdef, 1);
++        tzset();
++    }
++    if (setClockTime)
++        setClockTime(utc);
++    actTime = utc;
++    updateTime();
++}
++
++// the phone's location for the location sync; defined by the firmware (tftSetup.cpp), absent
++// elsewhere: our own location in *ourLat, *ourLon (both 0 without one), and 0 without a phone
++// connected over Bluetooth, 1 while it hasn't sent its location yet, 2 with its last location in
++// *lat, *lon, *alt and *seq raised by each new location from it
++int getPhoneLocation(int32_t *ourLat, int32_t *ourLon, int32_t *lat, int32_t *lon, int32_t *alt, uint32_t *seq)
++    __attribute__((weak));
++// takes the phone's last location as ours, or as the fixed position while the position is fixed
++void setPhoneLocation(void) __attribute__((weak));
++
++static const double phoneLocationTolerance = 50; // meters the locations may differ and still be in sync
++static struct {
++    lv_obj_t *button;
++    lv_obj_t *label;
++    SyncPopup ask;
++    bool canUpdate;   // the row is the "Update ..." button now (not the in sync text)
++    uint32_t seenSeq; // the phone's last location that could ask with the pop-up
++    bool declined;    // No to the pop-up for the location below: not asked again while the phone stays there
++    int32_t declinedLat, declinedLon;
++} phoneLocation;
++
++/**
++ * @brief the distance in meters between two locations (in 1e-7 degrees), good enough for nearby ones
++ */
++static double metersBetween(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2)
++{
++    double toRad = 1e-7 * M_PI / 180.0;
++    double dLat = ((double)lat2 - lat1) * toRad;
++    double dLon = ((double)lon2 - lon1) * toRad;
++    if (dLon > M_PI)
++        dLon -= 2 * M_PI;
++    else if (dLon < -M_PI)
++        dLon += 2 * M_PI;
++    double x = dLon * std::cos(((double)lat1 + lat2) / 2 * toRad);
++    return 6371000.0 * std::sqrt(x * x + dLat * dLat);
++}
++
++/**
++ * @brief "Location sync" entry below the time sync in the settings: the "Update ..." button while our
++ *        location differs from the phone's, a text when they're the same, greyed out without the phone's location
++ */
++void TFTView_320x240::createPhoneLocationSync(void)
++{
++    phoneLocation.button = createSyncRow(phoneSync.button, &phoneLocation.label, [](lv_event_t *e) {
++        if (phoneLocation.canUpdate && THIS->activeSettings == eNone)
++            THIS->applyPhoneLocation();
++    });
++    updatePhoneLocationSync();
++}
++
++/**
++ * @brief once a second: the location sync row as the phone's location is now, and the pop-up when a
++ *        new location from the phone comes in that isn't ours (not over the lock screen or the time
++ *        pop-up: it waits for those), unless it's where the phone was when the pop-up got a No
++ */
++void TFTView_320x240::updatePhoneLocationSync(void)
++{
++    if (!phoneLocation.button)
++        return;
++    int32_t ourLat = 0, ourLon = 0, lat = 0, lon = 0, alt = 0;
++    uint32_t seq = 0;
++    int state = getPhoneLocation ? getPhoneLocation(&ourLat, &ourLon, &lat, &lon, &alt, &seq) : 0;
++    bool inSync = state == 2 && (ourLat || ourLon) && metersBetween(ourLat, ourLon, lat, lon) <= phoneLocationTolerance;
++    phoneLocation.canUpdate = state == 2 && !inSync;
++    updateSyncRow(phoneLocation.button, phoneLocation.label, state, phoneLocation.canUpdate,
++                  state == 0   ? _("Location sync: no phone over Bluetooth")
++                  : state == 1 ? _("Location sync: waiting for the phone's location")
++                  : inSync     ? _("Location is in sync with the phone.")
++                               : _("Update location with Bluetooth connection"));
++
++    if (syncPopupShown(phoneLocation.ask)) {
++        if (state != 2 || inSync) { // the phone is gone, or our location is the phone's meanwhile
++            hideSyncPopup(phoneLocation.ask);
++        } else {
++            char buf[32];
++            snprintf(buf, sizeof(buf), "%.5f, %.5f", lat * 1e-7, lon * 1e-7);
++            lv_label_set_text(phoneLocation.ask.value, buf);
++        }
++    } else if (state == 2 && seq != phoneLocation.seenSeq && !screenLocked && !syncPopupShown(phoneSync.ask)) {
++        phoneLocation.seenSeq = seq;
++        if (!inSync && !(phoneLocation.declined && metersBetween(phoneLocation.declinedLat, phoneLocation.declinedLon, lat,
++                                                                 lon) <= phoneLocationTolerance))
++            showPhoneLocationPopup(lat, lon);
++    }
++}
++
++/**
++ * @brief the pop-up over everything: take the phone's location as ours (or as the fixed position)? No / Yes
++ */
++void TFTView_320x240::showPhoneLocationPopup(int32_t lat, int32_t lon)
++{
++    char buf[32];
++    snprintf(buf, sizeof(buf), "%.5f, %.5f", lat * 1e-7, lon * 1e-7);
++    showSyncPopup(
++        phoneLocation.ask,
++        db.config.position.fixed_position
++            ? _("The phone connected over Bluetooth reports its location. Make it the fixed position?")
++            : _("The phone connected over Bluetooth reports its location. Take it as this device's location?"),
++        buf,
++        [](lv_event_t *e) {
++            hideSyncPopup(phoneLocation.ask);
++            THIS->applyPhoneLocation();
++        },
++        [](lv_event_t *e) {
++            hideSyncPopup(phoneLocation.ask);
++            int32_t ourLat, ourLon, alt;
++            uint32_t seq;
++            if (getPhoneLocation && getPhoneLocation(&ourLat, &ourLon, &phoneLocation.declinedLat,
++                                                     &phoneLocation.declinedLon, &alt, &seq) == 2)
++                phoneLocation.declined = true;
++        });
++}
++
++/**
++ * @brief take the phone's last location as ours, or as the fixed position while the position is fixed
++ */
++void TFTView_320x240::applyPhoneLocation(void)
++{
++    int32_t ourLat, ourLon, lat, lon, alt;
++    uint32_t seq;
++    if (!setPhoneLocation || !getPhoneLocation || getPhoneLocation(&ourLat, &ourLon, &lat, &lon, &alt, &seq) != 2)
++        return;
++    setPhoneLocation();
++    phoneLocation.declined = false;
++    updatePosition(ownNode, lat, lon, alt, 0, 0);
++}
++
+ static void createTimeoutSwitch(void);
+ 
+ // the utilities folder and its icon: a wrench from the bottom left to the top right, its open jaw at the top
+@@ -15338,6 +15743,8 @@ void TFTView_320x240::init_screens(void)
+     createBootSoundSetting();
+     createTimeoutSwitch();
+     createDateTimeSetting();
++    createPhoneTimeSync();
++    createPhoneLocationSync();
+ 
+     activeMsgContainer = objects.messages_container;
+     // setup the two channel label panels with arrays that allow indexing
+@@ -17198,6 +17605,32 @@ void TFTView_320x240::ui_events_init(void)
+     lv_obj_add_event_cb(objects.home_lora_button, this->ui_event_LoRaButton, LV_EVENT_LONG_PRESSED, NULL);
+     lv_obj_add_event_cb(objects.home_bell_button, this->ui_event_BellButton, LV_EVENT_ALL, NULL);
+     lv_obj_add_event_cb(objects.home_location_button, this->ui_event_LocationButton, LV_EVENT_LONG_PRESSED, NULL);
++    // a long press on the Bluetooth line turns Bluetooth on or off (the device restarts for it); the screen
++    // keeps working beside a connected app; it pairs with a fixed PIN, shown on that line, as the screen
++    // can't show a random one; WiFi goes off with it, the radio can't do both
++    lv_obj_add_event_cb(
++        objects.home_bluetooth_button,
++        [](lv_event_t *e) {
++            if (!THIS->configComplete)
++                return;
++            meshtastic_Config_BluetoothConfig &bluetooth = THIS->db.config.bluetooth;
++            bluetooth.enabled = !bluetooth.enabled;
++            if (bluetooth.enabled) {
++                meshtastic_Config_NetworkConfig &network = THIS->db.config.network;
++                if (network.wifi_enabled) {
++                    network.wifi_enabled = false;
++                    THIS->controller->sendConfig(meshtastic_Config_NetworkConfig{network});
++                }
++                if (bluetooth.mode != meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN || bluetooth.fixed_pin < 100000 ||
++                    bluetooth.fixed_pin > 999999 || bluetooth.fixed_pin == 123456) {
++                    bluetooth.mode = meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN;
++                    bluetooth.fixed_pin = random(100000, 999999);
++                }
++            }
++            THIS->controller->sendConfig(meshtastic_Config_BluetoothConfig{bluetooth}, THIS->ownNode);
++            THIS->notifyReboot(true);
++        },
++        LV_EVENT_LONG_PRESSED, NULL);
+     lv_obj_add_event_cb(objects.home_wlan_button, this->ui_event_WLANButton, LV_EVENT_LONG_PRESSED, NULL);
+     lv_obj_add_event_cb(objects.home_mqtt_button, this->ui_event_MQTTButton, LV_EVENT_ALL, NULL);
+     lv_obj_add_event_cb(objects.home_transfer_button, this->ui_event_home_transfer_button, LV_EVENT_LONG_PRESSED, NULL);
+@@ -24529,22 +24962,32 @@ void TFTView_320x240::updateConnectionStatus(const meshtastic_DeviceConnectionSt
+     }
+ 
+     if (status.has_bluetooth) {
++        // the Bluetooth line, hidden in the layout (Bluetooth used to stop the screen), with its on / off
++        lv_obj_set_hidden(objects.home_bluetooth_label, false);
++        lv_obj_set_hidden(objects.home_bluetooth_button, false);
+         if (db.config.bluetooth.enabled) {
+             if (status.bluetooth.is_connected) {
+-                char buf[20];
+-                uint32_t mac = ownNode;
++                // a phone is connected, maybe still pairing: the PIN stays shown
+                 lv_obj_set_style_text_color(objects.home_bluetooth_label, colorLightGray, LV_PART_MAIN);
+-                sprintf(buf, "??:??:%02x:%02x:%02x:%02x", mac & 0xff, (mac & 0xff00) >> 8, (mac & 0xff0000) >> 16,
+-                        (mac & 0xff000000) >> 24);
+-                lv_label_set_text(objects.home_bluetooth_label, buf);
++                if (db.config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN)
++                    lv_label_set_text_fmt(objects.home_bluetooth_label, _("Connected, PIN %06u"),
++                                          (unsigned)db.config.bluetooth.fixed_pin);
++                else
++                    lv_label_set_text(objects.home_bluetooth_label, _("Connected"));
+                 lv_obj_set_style_bg_opa(objects.home_bluetooth_button, 0, LV_PART_MAIN);
+                 lv_obj_set_style_bg_image_src(objects.home_bluetooth_button, &img_home_bluetooth_on_button_image, LV_PART_MAIN);
+             } else {
++                // waiting for the app: the PIN to pair with
++                if (db.config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN)
++                    lv_label_set_text_fmt(objects.home_bluetooth_label, "PIN %06u", (unsigned)db.config.bluetooth.fixed_pin);
++                else
++                    lv_label_set_text(objects.home_bluetooth_label, _("Bluetooth on"));
+                 lv_obj_set_style_text_color(objects.home_bluetooth_label, colorMidGray, LV_PART_MAIN);
+                 lv_obj_set_style_bg_image_src(objects.home_bluetooth_button, &img_home_bluetooth_on_button_image, LV_PART_MAIN);
+                 lv_obj_set_style_bg_image_recolor_opa(objects.home_bluetooth_button, 255, LV_PART_MAIN);
+             }
+         } else {
++            lv_label_set_text(objects.home_bluetooth_label, _("Bluetooth off"));
+             lv_obj_set_style_text_color(objects.home_bluetooth_label, colorMidGray, LV_PART_MAIN);
+             lv_obj_set_style_bg_image_src(objects.home_bluetooth_button, &img_home_bluetooth_off_button_image, LV_PART_MAIN);
+             lv_obj_set_style_bg_image_recolor_opa(objects.home_bluetooth_button, 255, LV_PART_MAIN);
+@@ -27111,6 +27554,8 @@ void TFTView_320x240::task_handler(void)
+             actTime++;
+             updateTime();
+             updateTransferStatus();
++            updatePhoneTimeSync();
++            updatePhoneLocationSync();
+ 
+             if (curtime - lastrun5 >= 5) { // call every 5s
+                 lastrun5 = curtime;
+@@ -27134,7 +27579,8 @@ void TFTView_320x240::task_handler(void)
+                 lastrun10 = curtime;
+                 updateFreeMem();
+ 
+-                if ((db.config.network.wifi_enabled || db.module_config.mqtt.enabled) && !displaydriver->isPowersaving()) {
++                // also for the Bluetooth line, which shows whether the app is connected
++                if (!displaydriver->isPowersaving()) {
+                     controller->requestDeviceConnectionStatus();
+                 }
+             }
+diff --git a/source/graphics/common/ViewController.cpp b/source/graphics/common/ViewController.cpp
+index 98541c7b654e12d8285e732f82bb81649d2ea93a..e4dfd691e0d07544586432480755d61186bdb609 100644
+--- a/source/graphics/common/ViewController.cpp
++++ b/source/graphics/common/ViewController.cpp
+@@ -1002,6 +1002,16 @@ bool ViewController::packetReceived(const meshtastic_MeshPacket &p)
+             ILOG_WARN("ignoring message with invalid channel %d", (int)p.channel);
+             break;
+         }
++        if (p.from == myNodeNum && p.decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP) {
++            // sent by a connected phone: show it as our own message in the chat
++            uint32_t len = std::min<uint32_t>(p.decoded.payload.size, messagePayloadSize - 1);
++            LogMessageEnv msg(myNodeNum, p.to, p.channel, time, LogMessage::eDefault, false, len,
++                              (const uint8_t *)p.decoded.payload.bytes);
++            msg.bytes[len] = 0;
++            view->restoreMessage(msg);
++            log.write(msg);
++            break;
++        }
+         view->newMessage(p.from, p.to, p.channel, (const char *)p.decoded.payload.bytes, time);
+         if (!messageLog.append(std::make_unique<LogMessageEnv>(p.from, p.to, p.channel, time, LogMessage::eDefault, false,
+                                                                p.decoded.payload.size, p.decoded.payload.bytes)))

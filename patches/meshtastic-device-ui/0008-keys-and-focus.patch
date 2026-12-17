@@ -1,0 +1,317 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+index 711701decf7385cfbbdd650131be3975227b4b2a..f7af39f76e27182b6d7d992f4f06b5d6e1b4b409 100644
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -49,6 +49,7 @@
+ #include <iomanip>
+ #include <list>
+ #include <locale>
++#include <map>
+ #include <random>
+ #include <sstream>
+ #include <time.h>
+@@ -159,7 +160,78 @@ enum ScrollDirection {
+ 
+ extern const char *firmware_version;
+ 
++// objects whose key handler uses the letters W, S, J or K itself (games, PIN pad, ...), so these letters
++// don't move the focus there; in text fields they're typed anyway
++constexpr lv_obj_flag_t LV_OBJ_FLAG_LETTER_KEYS = LV_OBJ_FLAG_USER_1;
++ * @brief keyboards: W and S (and Vim's K and J) move the focus to the previous and next item, as rolling
++ *        the trackball up and down does (in a widget being edited they send left and right, as the trackball does), and on a
++ *        slider A and D move it left and right; not in text fields or objects with
++ *        LV_OBJ_FLAG_LETTER_KEYS, there they stay letters
++ */
++struct KeypadHook {
++    lv_indev_read_cb_t read; // the keyboard driver's own read function
++    uint32_t key;            // the key that's pressed (0 if none) and what it was turned into
++    uint32_t sent;
++};
++static std::map<lv_indev_t *, KeypadHook> keypadHooks;
++
++static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
++{
+         TFTView_320x240::lovedOnesKey(indev, key) ||
++    bool slide = key == 'a' || key == 'A' || key == 'd' || key == 'D';
++    bool up = key == 'w' || key == 'W' || key == 'k' || key == 'K';
++    if (!slide && !up && key != 's' && key != 'S' && key != 'j' && key != 'J')
++        return key;
++    lv_group_t *group = lv_indev_get_group(indev);
++    lv_obj_t *obj = group ? lv_group_get_focused(group) : nullptr;
++    if (!obj || lv_obj_has_class(obj, &lv_textarea_class) || lv_obj_has_flag(obj, LV_OBJ_FLAG_LETTER_KEYS))
++        return key;
++    // A and D move a slider left and right, as the trackball does
++    if (slide)
++        return !lv_obj_has_class(obj, &lv_slider_class) ? key : key == 'a' || key == 'A' ? LV_KEY_LEFT : LV_KEY_RIGHT;
++    if (lv_group_get_editing(group))
++        return up ? LV_KEY_LEFT : LV_KEY_RIGHT;
++    return up ? LV_KEY_PREV : LV_KEY_NEXT;
++}
++
++static void keypadRead(lv_indev_t *indev, lv_indev_data_t *data)
++{
++    KeypadHook &hook = keypadHooks[indev];
++    hook.read(indev, data);
++    // decided when the key goes down, so its release (and repeats) send the same
++    if (data->state == LV_INDEV_STATE_PRESSED) {
++        if (data->key != hook.key) {
++            hook.key = data->key;
++            hook.sent = focusKey(indev, data->key);
++        }
++        data->key = hook.sent;
++    } else {
++        if (hook.key && (data->key == hook.key || data->key == 0))
++            data->key = hook.sent;
++        hook.key = 0;
++    }
++}
++
++    // the key held down, kept on every read (also when the focus isn't on a board), so a key counts once when
++    // it goes down: the driver reports the press on every read while it's held (every 33 ms), and each of
++    // those as an Enter would pick a piece and let go of it again
++    static std::map<lv_indev_t *, uint32_t> down;
++    uint32_t pressed = data->state == LV_INDEV_STATE_PRESSED ? data->key : 0;
++    bool newPress = pressed && pressed != down[indev];
++    down[indev] = pressed;
++        if (newPress) {
++            key = pressed == LV_KEY_DOWN ? LV_KEY_LEFT : pressed == LV_KEY_UP ? LV_KEY_RIGHT : pressed;
++        }
++static void hookKeypads(void)
++{
++    for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev; indev = lv_indev_get_next(indev)) {
++        if (lv_indev_get_type(indev) != LV_INDEV_TYPE_KEYPAD || lv_indev_get_read_cb(indev) == keypadRead)
++            continue;
++        keypadHooks[indev] = KeypadHook{lv_indev_get_read_cb(indev), 0, 0};
++        lv_indev_set_read_cb(indev, keypadRead);
++    }
++}
++
+ TFTView_320x240 *TFTView_320x240::gui = nullptr;
+ lv_obj_t *TFTView_320x240::spinnerButton = nullptr;
+ uint32_t TFTView_320x240::currentNode = 0;
+@@ -3326,6 +3398,15 @@ void TFTView_320x240::ui_event_calculator(lv_event_t *e)
+ static const char *printableChars(void);
+ static void copyKeyboardStyle(lv_obj_t *kb);
+ 
++// the on-screen keyboard's OK goes away with it: the field gets its Enter (READY) first, then the
++// keyboard is hidden with its own hide function
++static void hideKeyboardOnReady(lv_obj_t *kb, void (*hide)(void))
++{
++    lv_obj_add_event_cb(
++        kb, [](lv_event_t *e) { lv_async_call([](void *hide) { ((void (*)(void))hide)(); }, lv_event_get_user_data(e)); },
++        LV_EVENT_READY, (void *)hide);
++}
++
+ static const lv_image_dsc_t *currencyIcon(void)
+ {
+     static lv_image_dsc_t dsc;
+@@ -4010,6 +4091,7 @@ void TFTView_320x240::createCurrency(void)
+     lv_obj_align(currency.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(currency.keyboard, false);
+     copyKeyboardStyle(currency.keyboard);
++    hideKeyboardOnReady(currency.keyboard, hideCurrencyKeyboard);
+     lv_obj_set_hidden(currency.keyboard, true);
+     lv_obj_add_event_cb(
+         currency.keyboard, [](lv_event_t *e) { hideCurrencyKeyboard(); }, LV_EVENT_CANCEL, NULL);
+@@ -4030,6 +4112,77 @@ void TFTView_320x240::ui_event_currency(lv_event_t *e)
+     showCurrencyList(0);
+ }
+ 
++    hideKeyboardOnReady(units.keyboard, hideUnitsKeyboard);
++    hideKeyboardOnReady(modExp.keyboard, hideModExpKeyboard);
++    hideKeyboardOnReady(gpsLog.keyboard, hidePointKeyboard);
++// a key in the games, in lower case and with Vim's H J K L as A S W D (left, down, up, right)
++/**
++static uint32_t gameKey(uint32_t key)
++{
++    static const char vim[] = "hjkl", wasd[] = "aswd";
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    const char *p = k && k < 0x80 ? strchr(vim, (int)k) : nullptr;
++    return p ? wasd[p - vim] : k;
++}
++
++// the arrow of a game key: W A S D and H J K L as the arrows, other keys as they are
++static uint32_t gameArrow(uint32_t key)
++{
++    switch (gameKey(key)) {
++    case 'a':
++        return LV_KEY_LEFT;
++    case 'd':
++        return LV_KEY_RIGHT;
++    case 'w':
++        return LV_KEY_UP;
++    case 's':
++        return LV_KEY_DOWN;
++    default:
++        return key;
++    }
++}
++
++/**
++ * @brief keys: on the board the arrows, W A S D or H J K L move the cursor (Enter selects and moves, Backspace undoes,
++        key = gameArrow(key);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
++ * @brief keys: on the board the arrows, W A S D or H J K L move the cursor, Enter or 1..9 (like the phone keypad: 1 is the
++        key = gameArrow(key);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
++ * @brief keys: on the field the arrows, W A S D or H J K L move the selector, Enter (the trackball press) or
++    uint32_t k = gameKey(key);
++    // W A S D (H J K L), Space and F act on the field also when one of the buttons has the focus
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
++ * @brief keys: on the field the arrows (the trackball), W A S D or H J K L steer, Space or Enter (the trackball
++    uint32_t k = gameKey(key);
++    // W A S D (H J K L) and Space act on the field also when one of the buttons has the focus
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
++ * @brief keys: on the board left and right (the trackball, A and D, or H and L) select a column, Enter (the
++ *        trackball press), Space, S or J drops a piece in it, 1..7 drop in that column, Esc closes;
++    uint32_t k = gameKey(key);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
++ * @brief keys: on the grid the arrows, W A S D or H J K L move the selector, a number key puts that number,
++    // W A S D, H J K L, Space and the numbers act on the grid also when one of the buttons has the focus
++    if (obj != sd.board && ((k && strchr("wasdhjkl ", (int)k)) || sdDigitKey(k, false) >= 0) &&
++        // H J K L (no digits on them) move also in an active cell, like the arrows
++        bool left = k == LV_KEY_LEFT || k == 'h', right = k == LV_KEY_RIGHT || k == 'l', up = k == LV_KEY_UP || k == 'k',
++             down = k == LV_KEY_DOWN || k == 'j';
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_obj_add_flag(ec.list, LV_OBJ_FLAG_LETTER_KEYS);
++    hideKeyboardOnReady(ec.keyboard, hideEcKeyboard);
++    lv_obj_add_flag(dh.close, LV_OBJ_FLAG_LETTER_KEYS); // k goes to the k field
++
++    lv_obj_add_flag(dh.list, LV_OBJ_FLAG_LETTER_KEYS);
++    hideKeyboardOnReady(dh.keyboard, hideDhKeyboard);
++    hideKeyboardOnReady(rsa.keyboard, hideRsaKeyboard);
++    hideKeyboardOnReady(modInv.keyboard, hideModInvKeyboard);
++    hideKeyboardOnReady(shamir.keyboard, hideShamirKeyboard);
++    hideKeyboardOnReady(bip.keyboard, hideBipKeyboard);
++    hideKeyboardOnReady(kc.keyboard, hideKcKeyboard);
+ // "Boot text": the text below the logo on the boot screen, kept in a file
+ static const char *bootTextFile = "/prefs/bootsubtitle.txt";
+ static const char *defaultBootText = "trust in the lord and saviour son of God\nJezus Christ";
+@@ -4281,6 +4434,7 @@ void TFTView_320x240::createBootText(void)
+     lv_keyboard_set_popovers(kb, false);
+     lv_keyboard_set_textarea(kb, field);
+     copyKeyboardStyle(kb);
++    hideKeyboardOnReady(kb, hideBootTextKeyboard);
+     lv_obj_set_hidden(kb, true);
+     lv_obj_add_event_cb(
+         kb, [](lv_event_t *e) { hideBootTextKeyboard(); }, LV_EVENT_READY, NULL);
+@@ -4891,6 +5045,8 @@ void TFTView_320x240::createPinKeypads(void)
+     copyKeyboardStyle(lockTextKeyboard);
+     lv_obj_set_hidden(lockTextKeyboard, true);
+     lv_obj_add_event_cb(lockTextKeyboard, ui_event_lock_text, LV_EVENT_CANCEL, (void *)3);
++    lv_obj_add_event_cb(lockTextKeyboard, ui_event_lock_text, LV_EVENT_READY, (void *)3);
++
+     // lock settings: rows for screen, settings and messages lock, the lock type and the password
+     lv_obj_t *panel = objects.settings_screen_lock_panel;
+     lv_obj_set_y(panel, 4);
+@@ -5219,6 +5375,7 @@ static lv_obj_t *createSwipePattern(lv_obj_t *parent, int32_t size, SwipePattern
+     lv_obj_set_user_data(obj, state);
+     state->finger.x = -1;
+     lv_obj_add_event_cb(obj, swipePatternEvent, LV_EVENT_ALL, NULL);
++    lv_obj_add_flag(obj, LV_OBJ_FLAG_LETTER_KEYS);
+     if (lv_group_get_default())
+         lv_group_add_obj(lv_group_get_default(), obj);
+     return obj;
+@@ -6383,6 +6540,7 @@ void TFTView_320x240::ui_events_init(void)
+     // lv_event_stop_processing then prevents the class default handler from also moving btn_id_sel.
+     lv_obj_add_event_cb(objects.screen_lock_button_matrix, ui_event_pin_screen_button,
+                         (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), 0);
++    lv_obj_add_flag(objects.screen_lock_button_matrix, LV_OBJ_FLAG_LETTER_KEYS);
+ 
+     lv_obj_add_event_cb(objects.settings_backup_checkbox, ui_event_backup_restore_radio_button, LV_EVENT_ALL, NULL);
+     lv_obj_add_event_cb(objects.settings_restore_checkbox, ui_event_backup_restore_radio_button, LV_EVENT_ALL, NULL);
+@@ -7590,8 +7748,11 @@ void TFTView_320x240::ui_event_Keyboard(lv_event_t *e)
+             // lv_textarea_add_char(ta, CR_REPLACEMENT);
+             break;
+         }
+-        case 35: { // keyboard
+-            lv_keyboard_set_popovers(objects.keyboard, !lv_keyboard_get_popovers(kb));
++        case 35: { // keyboard: it goes away
++            if (THIS->activePanel == objects.messages_panel)
++                THIS->hideKeyboard(objects.messages_panel);
++            else
++                lv_obj_set_hidden(kb, true);
+             break;
+         }
+         case 36: { // left
+@@ -8764,6 +8925,7 @@ void TFTView_320x240::ui_event_navHome(lv_event_t *e)
+     }
+ }
+ 
++        lv_obj_add_flag(b, LV_OBJ_FLAG_LETTER_KEYS);
+ void TFTView_320x240::loadMap(void)
+ {
+     if (!map) {
+@@ -13417,6 +13579,12 @@ void TFTView_320x240::setInputGroup(lv_group_t *group, bool restoreFocusState)
+     if (inputGroup && inputdriver->hasEncoderDevice())
+         lv_indev_set_group(inputdriver->getEncoder(), inputGroup);
+ 
++#ifdef USE_X11
++    if (inputGroup) {
++        for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev; indev = lv_indev_get_next(indev))
++    }
++#endif
++
+     if (restoreFocusState && inputGroup && (inputdriver->hasKeyboardDevice() || inputdriver->hasEncoderDevice())) {
+         lv_obj_t *focused = lv_group_get_focused(inputGroup);
+         // LVGL 9.6 skips refocusing the same object; inactive groups retain their selection but not its focus state.
+@@ -14053,6 +14221,7 @@ void TFTView_320x240::updateFreeMem(void)
+ void TFTView_320x240::task_handler(void)
+ {
+     MeshtasticView::task_handler();
++    hookKeypads();
+ 
+     if (screensInitialised) {
+ 
+diff --git a/source/input/I2CKeyboardInputDriver.cpp b/source/input/I2CKeyboardInputDriver.cpp
+index 3a64d55cf6b1f2408ec136570d2023cbb579f858..8163d11d9c7baa16b8db43a65c79628c3c0e6dd8 100644
+--- a/source/input/I2CKeyboardInputDriver.cpp
++++ b/source/input/I2CKeyboardInputDriver.cpp
+@@ -88,8 +88,28 @@ TDeckKeyboardInputDriver::TDeckKeyboardInputDriver(uint8_t address)
+     LV_KEY_END       = 3,   // 0x03, ETX
+ *******************************************************************/
+ 
++/**
++ * @brief the keyboard light is on while the focus is in a text field and off everywhere else, so also
++ *        while the screen is off or locked (the blank screen has no text field); Alt+B still toggles it
++ *        until the focus moves to or from a text field again
++ */
++static void updateTDeckKeyboardLight(uint8_t address, lv_indev_t *indev)
++{
++    static int lit = -1; // not known at boot
++    lv_group_t *group = lv_indev_get_group(indev);
++    lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
++    if (want == lit)
++        return;
++    lit = want;
++    Wire.beginTransmission(address);
++    Wire.write(0x01);           // set the brightness (keyboard firmware: LILYGO_KB_BRIGHTNESS_CMD)
++    Wire.write(want ? 127 : 0); // 127: the keyboard's own Alt+B brightness
++    Wire.endTransmission();
++}
++
+ void TDeckKeyboardInputDriver::readKeyboard(uint8_t address, lv_indev_t *indev, lv_indev_data_t *data)
+ {
++    updateTDeckKeyboardLight(address, indev);
+     uint32_t keyValue = 0;
+     uint8_t bytes = Wire.requestFrom(address, (uint8_t)1);
+     if (Wire.available() > 0 && bytes > 0) {
+@@ -198,8 +218,12 @@ void BBQ10KeyboardInputDriver::readKeyboard(uint8_t address, lv_indev_t *indev,
+     uint8_t bytes = Wire.requestFrom(address, (uint8_t)1);
+     if (Wire.available() > 0 && bytes > 0) {
+         keyValue = Wire.read();
+-        // ignore empty reads and keycode 224(E0, shift-0 on T-Deck) which causes internal issues
+-        if (keyValue != (char)0x00 && keyValue != (char)0xE0) {
++        // keycode 224 (E0) is Shift + microphone, the key with the 0 printed on it: type 0 (as is,
++        // a negative char value causes internal issues); the microphone alone or with Alt sends nothing
++        if (keyValue == (char)0xE0)
++            keyValue = '0';
++        // ignore empty reads
++        if (keyValue != (char)0x00) {
+             data->state = LV_INDEV_STATE_PRESSED;
+             ILOG_DEBUG("key press value: %d", (int)keyValue);
+ 

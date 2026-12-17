@@ -1,0 +1,1875 @@
+diff --git a/include/comms/WuiServer.h b/include/comms/WuiServer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd76974f4b49d293b916b79b3f9ee73764d84fcb
+--- /dev/null
++++ b/include/comms/WuiServer.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include <cstdint>
++#include <deque>
++#include <string>
++
++class IStorage;
++
++/**
++ * WUI: the SD card in a web browser (folders, download, upload, rename, delete, new folder) over HTTP on
++ * port 80 (8080 when 80 is taken), served by a small server that does its work in slices on the UI task
++ * (poll), as the SD card shares its bus with the screen and the radio. A browser logs in with the code
++ * given to start (as the password of the browser's login, any user name, or once with ?k=<code>).
++ * Uploads are checked: GET /api/crc gives the CRC-32 of the copy on the card. The page also updates the
++ * firmware builds on the card (upload, check, rename the previous build to (OLD), delete the oldest) and
++ * shows the chosen boot logo (GET /logo.png, made by the screen's side, see setLogo)
++ * It also brings up the WiFi it runs on: a hotspot of its own (ESP32); WiFi that was already on (the
++ * firmware's, the simulator's computer) is used as it is and left alone
++ */
++namespace wui
++{
++enum class Wifi { Off, Shared, Connecting, Connected, Failed, Hotspot };
++
++// true when WiFi was on before we started it (the firmware's, or the computer in the simulator)
++bool wifiShared(void);
++// WiFi as a hotspot (WPA2, psk of 8 characters or more; open without a psk); false when it can't
++bool startHotspot(const char *ssid, const char *psk);
++// WiFi off again, if it was us who started it
++void stopWifi(void);
++Wifi wifi(void);
++// our address ("" while there is none), and how many are on the hotspot
++std::string ip(void);
++int stations(void);
++// how many devices (addresses) used the page in the last half minute; the page pings while it's open
++int browsers(void);
++// the boot logo for the page, as a PNG file ("" when there is none); called on the UI task
++void setLogo(std::string (*png)(void));
++
++// with code "" everyone gets in, without logging in
++bool start(IStorage *(*storage)(void), const std::string &code);
++void stop(void);
++bool running(void);
++int port(void);
++// does what the connections need for up to budgetMs; true when there was something to do
++bool poll(uint32_t budgetMs);
++// what it did last, for the screen ("Upload a.jpg 45%"); true once after it changed
++bool activityChanged(void);
++const std::string &activity(void);
++// what it did, a line for each file operation, the newest last, like a terminal (a progress line is
++// updated in place until it's done); opLogVersion changes with every change to it
++const std::deque<std::string> &opLog(void);
++uint32_t opLogVersion(void);
++} // namespace wui
+diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
+index 6f7805c01f0d721cf6af85ef964aeaf476729ee1..c67cbbb3c332387fa4af42693a26cd3985bd54e5 100644
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -79,6 +79,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     // USB copy takes every key and the trackball while it's open; true when it did
+     static bool usbCopyKey(lv_indev_t *indev, uint32_t key);
+     static bool usbCopyEncoder(lv_indev_t *indev, lv_indev_data_t *data);
++    // the WUI takes every key and the trackball while it's open; true when it did
++    static bool wuiKey(lv_indev_t *indev, uint32_t key);
++    static bool wuiEncoder(lv_indev_t *indev, lv_indev_data_t *data);
+ 
+     // methods to update view
+     void setMyInfo(uint32_t nodeNum, meshtastic_MyNodeInfo_device_id_t device_id) override;
+@@ -585,6 +588,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     void createUsbCopyButton(void);
+     void createUsbCopy(void);
+     static void ui_event_usb_copy(lv_event_t *e);
++    void createWuiButton(void);
++    void createWui(void);
++    static void ui_event_wui(lv_event_t *e);
+     void createChessButton(void);
+     void createChess(void);
+     static void ui_event_chess(lv_event_t *e);
+diff --git a/include/storage/FatFsStorage.h b/include/storage/FatFsStorage.h
+index bea7d57cadd97f6584d97adc1e338a5a1c66b748..877b7a96c94bc9460ab0337c31b37076aeff6e82 100644
+--- a/include/storage/FatFsStorage.h
++++ b/include/storage/FatFsStorage.h
+@@ -60,6 +60,7 @@ class FatFsStorage : public IStorage
+     bool rename(const char *from, const char *to) override;
+     bool hide(const char *path) override;
+     bool list(const char *dir, const std::function<void(const char *name, bool isDir)> &cb) override;
++    bool listSized(const char *dir, const std::function<void(const char *name, bool isDir, uint64_t size)> &cb) override;
+ 
+     fs::FS *arduinoFS(void) override;
+ 
+diff --git a/include/storage/IStorage.h b/include/storage/IStorage.h
+index 6fa87092b4a9bb9efb7ed87f735c56b62574e4ce..4c5feb9d4b2d873479498d72c03adf30e95d0161 100644
+--- a/include/storage/IStorage.h
++++ b/include/storage/IStorage.h
+@@ -90,6 +90,11 @@ class IStorage
+     virtual bool hide(const char *path) { return false; }
+     // cb must not call methods on this storage object while list is active.
+     virtual bool list(const char *dir, const std::function<void(const char *name, bool isDir)> &cb) = 0;
++    // list with each file's size in bytes (0 for a folder); sizes are 0 where the volume doesn't give them
++    virtual bool listSized(const char *dir, const std::function<void(const char *name, bool isDir, uint64_t size)> &cb)
++    {
++        return list(dir, [&cb](const char *name, bool isDir) { cb(name, isDir, 0); });
++    }
+ 
+     // Arduino view of the volume (FTP server); nullptr when not available
+     virtual fs::FS *arduinoFS(void) { return nullptr; }
+diff --git a/include/storage/PosixStorage.h b/include/storage/PosixStorage.h
+index cf89592dfd0115d14e4ef296a29d5f1003818685..4e6200f17ea97943819e1bb560b8892b7b561ba5 100644
+--- a/include/storage/PosixStorage.h
++++ b/include/storage/PosixStorage.h
+@@ -22,6 +22,7 @@ class PosixStorage : public IStorage
+     bool remove(const char *path) override;
+     bool rename(const char *from, const char *to) override;
+     bool list(const char *dir, const std::function<void(const char *name, bool isDir)> &cb) override;
++    bool listSized(const char *dir, const std::function<void(const char *name, bool isDir, uint64_t size)> &cb) override;
+ 
+   private:
+     std::string full(const char *path) const;
+diff --git a/source/comms/WuiServer.cpp b/source/comms/WuiServer.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3248c6fe5e588b0b31bcce3720cc869f20b96094
+--- /dev/null
++++ b/source/comms/WuiServer.cpp
+@@ -0,0 +1,1162 @@
++#include "comms/WuiServer.h"
++
++#if defined(ARCH_PORTDUINO) || (defined(ARDUINO_ARCH_ESP32) && !defined(CONFIG_IDF_TARGET_ESP32P4))
++
++#include "lvgl.h"
++#include "storage/IStorage.h"
++#include "util/ILog.h"
++#include <algorithm>
++#include <arpa/inet.h>
++#include <cerrno>
++#include <cstring>
++#include <fcntl.h>
++#include <memory>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#include <deque>
++#include <vector>
++
++#if defined(ARCH_PORTDUINO)
++#include <ifaddrs.h>
++#include <net/if.h>
++#else
++#include <WiFi.h>
++#if __has_include(<ESPmDNS.h>)
++#include <ESPmDNS.h>
++#define WUI_MDNS 1
++#endif
++#endif
++
++#ifndef MSG_NOSIGNAL
++#define MSG_NOSIGNAL 0
++#endif
++
++namespace wui
++{
++namespace
++{
++constexpr int maxConns = 4;
++constexpr size_t chunk = 8192;
++constexpr size_t maxHead = 8192;
++constexpr uint32_t idleMs = 20000;     // a connection that does nothing this long is closed
++constexpr size_t maxEntries = 20000;   // a folder is listed up to this many entries
++constexpr size_t maxLog = 60;          // the log keeps this many lines
++[[maybe_unused]] const char *hostName = "wshtf"; // mDNS: http://wshtf.local
++const char *partSuffix = ".wuipart";   // an upload goes into <name>.wuipart until it's all there
++
++// the page: the folders of the SD card, uploads (also dropped files) one after the other with progress, each
++// checked with the CRC-32 of the copy on the card; the firmware update (upload, check, rename the previous
++// build to (OLD), delete the oldest); the chosen boot logo in the header; and a log of what it did. While
++// it's open it pings, so the T-Deck can count the devices that use it
++const char page[] = R"WUI(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>WSHTF WUI</title><style>
++body{font:15px system-ui,sans-serif;margin:0;background:#1b1e23;color:#e6e6e6}
++header{background:#23272e;padding:10px 14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;position:sticky;top:0;z-index:1}
++h1{font-size:17px;margin:0 10px 0 0;color:#67ea94}#logo{height:40px;width:auto;display:block;border-radius:6px}
++#free{color:#999;font-size:13px;margin-left:auto}
++button,label.b{background:#216ad8;color:#fff;border:0;border-radius:6px;padding:7px 12px;font:inherit;cursor:pointer}
++button:disabled{opacity:.45;cursor:default}
++#path{padding:10px 14px;word-break:break-all}#path a{color:#67ea94;text-decoration:none}
++table{width:100%;border-collapse:collapse}td{padding:7px 14px;border-top:1px solid #2c3139;word-break:break-all}
++tr:hover{background:#23272e}td.s{text-align:right;color:#999;white-space:nowrap;font-size:13px}
++td.a{text-align:right;white-space:nowrap}td.a button{background:#3a4049;padding:4px 8px;margin-left:4px}
++a.n{color:#e6e6e6;text-decoration:none}.dot{opacity:.55}#up{padding:0 14px;color:#999;font-size:13px}
++progress{width:100%;height:8px}
++#drop{display:none;position:fixed;inset:0;background:#216ad8cc;color:#fff;font-size:24px;align-items:center;justify-content:center;z-index:2}
++details{margin:10px 14px;background:#23272e;border-radius:8px;padding:8px 12px}summary{cursor:pointer;color:#67ea94;font-weight:600}
++.fw{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}.fw input[type=number]{width:6em;font:inherit;padding:4px}
++.note{color:#999;font-size:13px;margin:8px 0 0}#fwPlan{margin:8px 0 0;padding-left:22px;font-size:14px}
++.lh{margin:10px 14px 4px;color:#999;font-size:13px}
++#log{background:#0e1013;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;height:10em;overflow-y:auto;margin:0 14px 6px;padding:6px 10px;border:1px solid #2c3139;border-radius:6px;white-space:pre-wrap;word-break:break-all}
++#log .ok{color:#67ea94}#log .bad{color:#ff6b5e}#log .t{color:#666}
++</style></head><body>
++<header><img id="logo" src="/logo.png" alt="" onerror="this.remove()"><h1>WSHTF &middot; SD card</h1><label class="b">Upload<input id="f" type="file" multiple hidden></label>
++<button id="mk">New folder</button><button id="rf">Refresh</button><span id="free"></span></header>
++<details id="fwBox"><summary>Firmware update</summary>
++<p class="note">Update = <b>Upload</b> the .bin as <code>v&lt;N&gt; of WSHTF.bin</code> &rarr; <b>Check</b> it (CRC-32 of the copy on the card against the file) &rarr; <b>Rename</b> the previous build to <code>(OLD) v&lt;its number&gt; of WSHTF.bin</code> &rarr; <b>Delete</b> the oldest builds, so the new build and one <code>(OLD)</code> build are left. Only files named <code>v&lt;N&gt; of WSHTF.bin</code> or <code>(OLD) v&lt;N&gt; of WSHTF.bin</code> count as builds; others (<code>MESHTASTIC*.bin</code> too) are never touched. Every step is written in the log below; a bad copy stops it before anything else changes.</p>
++<div class="fw"><input id="fwFile" type="file" accept=".bin"><label>Version v<input id="fwV" type="number" min="1"></label><button id="fwBtn" disabled>Update</button></div>
++<ol id="fwPlan"></ol></details>
++<div class="lh">Log</div><div id="log"></div>
++<div id="path"></div><div id="up"></div><table><tbody id="t"></tbody></table><div id="drop">Drop files to upload</div>
++<script>
++let cwd='/',queue=[],busy=false,dc=0,root=[];
++const $=i=>document.getElementById(i),J=(a,b)=>a=='/'?'/'+b:a+'/'+b,U=encodeURIComponent;
++const E=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
++function sz(n){if(n<1024)return n+' B';const u=['KB','MB','GB','TB'];let i=-1;do{n/=1024;i++}while(n>=1024&&i<3);return n.toFixed(1)+' '+u[i]}
++function log(t,c){const L=$('log'),d=document.createElement('div'),s=document.createElement('span');s.className='t';s.textContent=new Date().toTimeString().slice(0,8)+'  ';d.appendChild(s);d.appendChild(document.createTextNode(t));if(c)d.className=c;L.appendChild(d);while(L.childNodes.length>500)L.firstChild.remove();L.scrollTop=L.scrollHeight}
++async function req(m,u){const r=await fetch(u,{method:m});if(!r.ok)throw new Error(await r.text()||r.statusText);return r}
++async function info(){try{const j=await(await req('GET','/api/info')).json();$('free').textContent=j.total?sz(j.free)+' free of '+sz(j.total):''}catch(e){}}
++async function load(d){try{const j=await(await req('GET','/api/list?path='+U(d))).json();cwd=j.path;show(j.entries,j.more);if(cwd=='/'){root=j.entries;plan()}}
++catch(e){log('List '+d+': '+e.message,'bad');if(d!='/')load('/')}}
++function show(es,more){
++es.sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0],undefined,{numeric:true,sensitivity:'base'}));
++let p='<a href="#" data-d="/">SD</a>',acc='';
++for(const s of cwd.split('/').filter(x=>x)){acc+='/'+s;p+=' / <a href="#" data-d="'+E(acc)+'">'+E(s)+'</a>'}
++$('path').innerHTML=p;
++let h=cwd!='/'?'<tr><td colspan=3><a class="n" href="#" data-d="'+E(cwd.replace(/\/[^/]*$/,'')||'/')+'">&#128193; ..</a></td></tr>':'';
++for(const[n,d,s]of es){const f=J(cwd,n);
++h+='<tr class="'+(n[0]=='.'?'dot':'')+'"><td>'+(d?'<a class="n" href="#" data-d="'+E(f)+'">&#128193; '+E(n)+'</a>':'<a class="n" target="_blank" href="/api/file?path='+U(f)+'">&#128196; '+E(n)+'</a>')
+++'</td><td class="s">'+(d?'':sz(s))+'</td><td class="a">'+(d?'':'<button data-g="'+E(f)+'" title="Download">&#11015;</button>')
+++'<button data-r="'+E(f)+'" title="Rename">&#9998;</button><button data-x="'+E(f)+'" title="Delete">&#10005;</button></td></tr>'}
++if(more)h+='<tr><td colspan=3>(more entries than are shown)</td></tr>';
++$('t').innerHTML=h||'<tr><td>Empty folder</td></tr>'}
++document.addEventListener('click',async e=>{const t=e.target.closest('[data-d],[data-g],[data-r],[data-x]');if(!t)return;const ds=t.dataset;
++if(ds.d!==undefined){e.preventDefault();load(ds.d)}
++else if(ds.g){log('Download '+ds.g);const a=document.createElement('a');a.href='/api/file?dl=1&path='+U(ds.g);document.body.appendChild(a);a.click();a.remove()}
++else if(ds.r){const o=ds.r.split('/').pop(),n=prompt('New name',o);if(!n||n==o)return;const to=J(cwd,n);
++try{await req('POST','/api/rename?from='+U(ds.r)+'&to='+U(to));log('Renamed '+ds.r+' to '+to)}catch(x){log('Rename '+ds.r+': '+x.message,'bad')}load(cwd)}
++else if(ds.x){if(!confirm('Delete '+ds.x+'?'))return;try{await req('POST','/api/delete?path='+U(ds.x));log('Deleted '+ds.x)}catch(x){log('Delete '+ds.x+': '+x.message,'bad')}load(cwd);info()}});
++$('mk').onclick=async()=>{const n=prompt('Folder name');if(!n)return;const p=J(cwd,n);try{await req('POST','/api/mkdir?path='+U(p));log('New folder '+p)}catch(x){log('New folder '+p+': '+x.message,'bad')}load(cwd)};
++$('rf').onclick=()=>{load(cwd);info()};
++// the CRC-32 (zlib's) of a file in the browser, to hold against the copy on the card (GET /api/crc)
++const CT=(()=>{const t=new Uint32Array(256);for(let i=0;i<256;i++){let c=i;for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;t[i]=c>>>0}return t})();
++async function crcOf(f){const d=new Uint8Array(await f.arrayBuffer());let c=0xffffffff;for(let i=0;i<d.length;i++)c=CT[(c^d[i])&255]^(c>>>8);return(c^0xffffffff)>>>0}
++const hex=n=>n.toString(16).padStart(8,'0');
++function put(f,path){return new Promise((ok,no)=>{const x=new XMLHttpRequest();
++$('up').innerHTML='Uploading '+E(path)+(queue.length?' (+'+queue.length+' more)':'')+'<progress id="pg" max=1 value=0></progress>';
++x.upload.onprogress=e=>{if(e.lengthComputable)$('pg').value=e.loaded/e.total};
++x.onloadend=()=>{$('up').innerHTML='';x.status==200?ok():no(new Error(x.responseText||x.statusText||'no connection'))};
++x.open('PUT','/api/file?path='+U(path));x.send(f)})}
++async function upload(f,path){log('Upload '+path+' ('+sz(f.size)+')');const t0=Date.now();await put(f,path);
++log('Uploaded '+path+' in '+((Date.now()-t0)/1000).toFixed(1)+' s')}
++// true when the copy on the card has the file's size and CRC-32
++async function check(f,path){log('Check '+path+' (CRC-32)');const want=await crcOf(f);
++const j=await(await req('GET','/api/crc?path='+U(path)+'&expect='+hex(want))).json();
++if(j.size===f.size&&j.crc===want){log('Checked '+path+': CRC-32 '+hex(want)+', the same as the file','ok');return true}
++log('Check of '+path+' FAILED: the card has CRC-32 '+hex(j.crc)+' and '+j.size+' bytes, the file '+hex(want)+' and '+f.size+' bytes','bad');return false}
++$('f').onchange=e=>{add(e.target.files);e.target.value=''};
++function add(fs){for(const f of fs)queue.push([f,cwd]);next()}
++async function next(){if(busy)return;const it=queue.shift();if(!it){info();return}busy=true;const[f,d]=it,p=J(d,f.name);
++try{await upload(f,p);if(!await check(f,p))log('Upload '+f.name+' again','bad')}catch(e){log('Upload of '+p+' failed: '+e.message,'bad')}
++busy=false;if(d==cwd)load(cwd);next()}
++addEventListener('dragenter',e=>{e.preventDefault();dc++;$('drop').style.display='flex'});
++addEventListener('dragleave',e=>{if(--dc<=0){dc=0;$('drop').style.display='none'}});
++addEventListener('dragover',e=>e.preventDefault());
++addEventListener('drop',e=>{e.preventDefault();dc=0;$('drop').style.display='none';add(e.dataTransfer.files)});
++// the firmware builds at the top of the card: v<N> of WSHTF.bin and (OLD) v<N> of WSHTF.bin (only these;
++// files with other names are left alone)
++const BUILD=/^(\(OLD\) )?v(\d+) of WSHTF\.bin$/,fwName=v=>'v'+v+' of WSHTF.bin',oldName=v=>'(OLD) '+fwName(v);
++function builds(){const r=[];for(const[n,d]of root){const m=!d&&BUILD.exec(n);if(m)r.push({name:n,v:+m[2],old:!!m[1]})}return r}
++async function loadRoot(){root=(await(await req('GET','/api/list?path=/')).json()).entries}
++// upload, check; the newest other build without (OLD) becomes (OLD) v<its number> (without one, the newest
++// (OLD) build stays as it is); every other build is deleted
++function steps(n,f){const t=fwName(n),all=builds(),bs=all.filter(b=>b.name!==t).sort((a,b)=>b.v-a.v||a.old-b.old),s=[];
++s.push({k:'up',t:'Upload '+f.name+' ('+sz(f.size)+') as '+t+(all.some(b=>b.name==t)?' (the one there is replaced)':'')});
++s.push({k:'ck',t:'Check '+t+': CRC-32 of the copy on the card against the file'});
++const p=bs.find(b=>!b.old),keep=p?oldName(p.v):(bs.find(b=>b.old)||{}).name;
++if(p)s.push({k:'mv',t:'Rename the previous build '+p.name+' to '+keep,from:p.name,to:keep});
++else if(keep)s.push({k:'keep',t:'Keep the previous build '+keep});
++for(const o of bs)if(o!==p&&o.name!==keep)s.push({k:'rm',t:'Delete the old build '+o.name,name:o.name});
++if(p&&bs.some(o=>o.name===keep))s.find(x=>x.k=='mv').over=1; // the (OLD) one of that number goes first
++return s}
++function plan(){const n=+$('fwV').value,f=$('fwFile').files[0],ol=$('fwPlan');
++if(!$('fwV').dataset.t)$('fwV').value=builds().reduce((m,b)=>Math.max(m,b.v),0)+1;
++const v=+$('fwV').value;$('fwBtn').textContent='Update to '+(v>0?fwName(v):'v…');$('fwBtn').disabled=busy||!f||!(v>0);ol.textContent='';
++if(!f||!(v>0))return;for(const s of steps(v,f)){const li=document.createElement('li');li.textContent=s.t;ol.appendChild(li)}}
++$('fwFile').onchange=plan;$('fwV').oninput=()=>{$('fwV').dataset.t='1';plan()};
++const note=t=>req('POST','/api/log?text='+U(t)).catch(()=>{});
++$('fwBtn').onclick=async()=>{const n=+$('fwV').value,f=$('fwFile').files[0];if(busy||!f||!(n>0))return;
++busy=true;$('fwBtn').disabled=true;const t='/'+fwName(n);
++try{await loadRoot();const ss=steps(n,f);
++log('Firmware update to '+fwName(n)+': '+ss.length+' steps: upload, check, rename previous to (OLD), delete oldest');
++await note('Firmware update to '+fwName(n)+': upload, check, rename previous to (OLD), delete oldest');
++for(const[i,s]of ss.entries()){const st='Step '+(i+1)+'/'+ss.length+': ';
++if(s.k=='up'){log(st+'upload '+f.name+' as '+t);await upload(f,t)}
++else if(s.k=='ck'){log(st+'check '+t);if(!await check(f,t)){log('Delete '+t+': a bad copy must not be installed','bad');
++await req('POST','/api/delete?path='+U(t)).then(()=>log('Deleted '+t)).catch(e=>log('Delete '+t+': '+e.message,'bad'));
++throw new Error('Update stopped: the old builds are left as they were. Try again.')}}
++else if(s.k=='mv'){log(st+'rename /'+s.from+' to /'+s.to);
++if(s.over){await req('POST','/api/delete?path='+U('/'+s.to));log('Deleted /'+s.to+', it is replaced')}
++await req('POST','/api/rename?from='+U('/'+s.from)+'&to='+U('/'+s.to));log('Renamed /'+s.from+' to /'+s.to)}
++else if(s.k=='rm'){log(st+'delete /'+s.name);await req('POST','/api/delete?path='+U('/'+s.name));log('Deleted /'+s.name)}
++else log(st+s.t.charAt(0).toLowerCase()+s.t.slice(1))}
++log('Update done: '+fwName(n)+' is on the card and checked. Close the WUI and install it with the Launcher.','ok');
++await note('Firmware update to '+fwName(n)+' done: on the card and checked');
++delete $('fwV').dataset.t;$('fwFile').value=''}
++catch(e){log(e.message||String(e),'bad');note('Firmware update to '+fwName(n)+' stopped: '+(e.message||e))}
++busy=false;load(cwd);if(cwd!='/')load('/');info();plan();next()};
++log('Connected to the T-Deck');load('/');info();
++// so the T-Deck counts this device while the page is open
++setInterval(()=>fetch('/api/ping').catch(()=>{}),10000);
++</script></body></html>
++)WUI";
++
++struct Conn {
++    int fd = -1;
++    enum Phase { Head, Body, Send, Crc } phase = Head;
++    std::string head;             // the request's head as it comes in
++    std::string out;              // response bytes still to send, from outPos
++    size_t outPos = 0;
++    std::unique_ptr<IFile> file;  // the file being uploaded or downloaded
++    uint64_t left = 0, total = 0; // body bytes still to come, or file bytes still to send; of how many
++    std::string path, name;       // the file's path and name (uploads, downloads)
++    bool upload = false;
++    uint32_t gen = 0;             // the storage's generation when the file was opened
++    uint32_t last = 0;            // when something last happened
++    int pct = -1;                 // the progress last shown
++    uint32_t crc = 0;             // a check: the CRC-32 so far
++    std::string expect;           // and the one the browser has (hex), "" when it gave none
++};
++
++int listenFd = -1, portNo = 0;
++IStorage *(*storageFn)(void) = nullptr;
++std::string code;
++Conn conns[maxConns];
++std::vector<char> buf;
++std::string act;
++bool actNew = false;
++std::deque<std::string> logLines;
++bool logProgress = false; // the last line is a progress line, updated in place
++uint32_t logVer = 0;
++std::string (*logoPng)(void) = nullptr;
++// the addresses that used the page lately, and when they last did
++constexpr int maxSeen = 16;
++constexpr uint32_t seenMs = 30000;
++struct Seen {
++    uint32_t addr = 0, at = 0;
++} seen[maxSeen];
++
++void sawAddress(uint32_t addr)
++{
++    Seen *slot = &seen[0];
++    for (Seen &s : seen) {
++        if (s.at && s.addr == addr) {
++            slot = &s;
++            break;
++        }
++        if (!s.at || (slot->at && lv_tick_elaps(s.at) > lv_tick_elaps(slot->at)))
++            slot = &s; // a free slot, or else the one seen longest ago
++    }
++    slot->addr = addr;
++    slot->at = lv_tick_get() | 1; // 0 is a free slot
++}
++
++// a line for the log; a progress line (of an upload, a download, a check) stays the last line and is
++// updated in place, until the next line, which is what came of it, takes its place
++void logLine(const std::string &text, bool isProgress)
++{
++    if (logProgress && !logLines.empty())
++        logLines.back() = text;
++    else
++        logLines.push_back(text);
++    while (logLines.size() > maxLog)
++        logLines.pop_front();
++    logProgress = isProgress;
++    logVer++;
++}
++
++void setActivity(const std::string &text, bool isProgress = false)
++{
++    act = text;
++    actNew = true;
++    logLine(text, isProgress);
++}
++
++// zlib's CRC-32, going on from crc (0 to start)
++uint32_t crc32(uint32_t crc, const uint8_t *p, size_t n)
++{
++    static uint32_t table[256];
++    if (!table[1])
++        for (uint32_t i = 0; i < 256; i++) {
++            uint32_t c = i;
++            for (int k = 0; k < 8; k++)
++                c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
++            table[i] = c;
++        }
++    crc = ~crc;
++    while (n--)
++        crc = table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
++    return ~crc;
++}
++
++// a 64 bit number in decimal; the ESP32's printf (newlib nano) has no %llu
++std::string num(uint64_t n)
++{
++    char text[24], *p = text + sizeof(text);
++    *--p = '\0';
++    do {
++        *--p = '0' + n % 10;
++        n /= 10;
++    } while (n);
++    return p;
++}
++
++std::string lower(std::string s)
++{
++    std::transform(s.begin(), s.end(), s.begin(), ::tolower);
++    return s;
++}
++
++std::string urlDecode(const std::string &s)
++{
++    std::string out;
++    for (size_t i = 0; i < s.size(); i++) {
++        if (s[i] == '%' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
++            out += (char)strtol(s.substr(i + 1, 2).c_str(), nullptr, 16);
++            i += 2;
++        } else {
++            out += s[i] == '+' ? ' ' : s[i];
++        }
++    }
++    return out;
++}
++
++std::string urlEncode(const std::string &s)
++{
++    std::string out;
++    char hex[4];
++    for (unsigned char c : s) {
++        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
++            out += c;
++        } else {
++            snprintf(hex, sizeof(hex), "%%%02X", c);
++            out += hex;
++        }
++    }
++    return out;
++}
++
++std::string param(const std::string &query, const char *key)
++{
++    size_t pos = 0, len = strlen(key);
++    while (pos <= query.size()) {
++        size_t end = query.find('&', pos);
++        if (end == std::string::npos)
++            end = query.size();
++        if (query.compare(pos, len, key) == 0 && pos + len < query.size() && query[pos + len] == '=')
++            return urlDecode(query.substr(pos + len + 1, end - pos - len - 1));
++        pos = end + 1;
++    }
++    return "";
++}
++
++// an absolute path without "." or ".." parts, empty parts or a slash at the end; false when it isn't one
++bool cleanPath(std::string &path)
++{
++    if (path.empty() || path[0] != '/' || path.find('\\') != std::string::npos)
++        return false;
++    std::string out;
++    size_t pos = 1;
++    while (pos <= path.size()) {
++        size_t end = path.find('/', pos);
++        if (end == std::string::npos)
++            end = path.size();
++        std::string part = path.substr(pos, end - pos);
++        if (part == "." || part == "..")
++            return false;
++        if (!part.empty())
++            out += "/" + part;
++        pos = end + 1;
++    }
++    path = out.empty() ? "/" : out;
++    return true;
++}
++
++std::string baseName(const std::string &path)
++{
++    return path.substr(path.find_last_of('/') + 1);
++}
++
++std::string json(const std::string &s)
++{
++    std::string out = "\"";
++    char esc[8];
++    for (unsigned char c : s) {
++        if (c == '"' || c == '\\') {
++            out += '\\';
++            out += c;
++        } else if (c < 0x20) {
++            snprintf(esc, sizeof(esc), "\\u%04x", c);
++            out += esc;
++        } else {
++            out += c;
++        }
++    }
++    return out + "\"";
++}
++
++std::string base64Decode(const std::string &in)
++{
++    std::string out;
++    uint32_t val = 0;
++    int bits = 0;
++    for (char c : in) {
++        int d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52
++                : c == '+'                 ? 62
++                : c == '/'                 ? 63
++                                           : -1;
++        if (d < 0)
++            continue;
++        val = (val << 6) | d;
++        bits += 6;
++        if (bits >= 8) {
++            bits -= 8;
++            out += (char)((val >> bits) & 0xff);
++        }
++    }
++    return out;
++}
++
++const char *mimeType(const std::string &name)
++{
++    size_t dot = name.find_last_of('.');
++    std::string ext = dot == std::string::npos ? "" : lower(name.substr(dot + 1));
++    static const struct {
++        const char *ext, *type;
++    } types[] = {{"html", "text/html; charset=utf-8"}, {"htm", "text/html; charset=utf-8"}, {"txt", "text/plain; charset=utf-8"},
++                 {"md", "text/plain; charset=utf-8"}, {"csv", "text/plain; charset=utf-8"}, {"log", "text/plain; charset=utf-8"},
++                 {"gpx", "application/gpx+xml"},      {"json", "application/json"},          {"jpg", "image/jpeg"},
++                 {"jpeg", "image/jpeg"},              {"png", "image/png"},                  {"gif", "image/gif"},
++                 {"bmp", "image/bmp"},                {"webp", "image/webp"},                {"svg", "image/svg+xml"},
++                 {"mp3", "audio/mpeg"},               {"wav", "audio/wav"},                  {"pdf", "application/pdf"}};
++    for (auto &t : types)
++        if (ext == t.ext)
++            return t.type;
++    return "application/octet-stream";
++}
++
++const char *statusText(int status)
++{
++    switch (status) {
++    case 200:
++        return "OK";
++    case 204:
++        return "No Content";
++    case 302:
++        return "Found";
++    case 400:
++        return "Bad Request";
++    case 401:
++        return "Unauthorized";
++    case 404:
++        return "Not Found";
++    case 405:
++        return "Method Not Allowed";
++    case 409:
++        return "Conflict";
++    case 411:
++        return "Length Required";
++    case 431:
++        return "Request Header Fields Too Large";
++    case 503:
++        return "Service Unavailable";
++    default:
++        return "Internal Server Error";
++    }
++}
++
++std::string header(int status, const char *type, uint64_t length, const std::string &extra = "")
++{
++    char line[128];
++    snprintf(line, sizeof(line), "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: ", status, statusText(status), type);
++    return line + num(length) + "\r\n" + extra + "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
++}
++
++void respond(Conn &c, int status, const std::string &body, const char *type = "text/plain; charset=utf-8",
++             const std::string &extra = "")
++{
++    c.out = header(status, type, body.size(), extra) + body;
++    c.outPos = 0;
++    c.left = 0;
++    c.phase = Conn::Send;
++}
++
++void closeConn(Conn &c)
++{
++    if (c.upload && c.file) {
++        c.file.reset();
++        IStorage *sd = storageFn ? storageFn() : nullptr;
++        if (sd && sd->generation() == c.gen)
++            sd->remove((c.path + partSuffix).c_str());
++        setActivity("Upload of " + c.name + " broken off");
++    }
++    c.file.reset();
++    if (c.fd >= 0) {
++        shutdown(c.fd, SHUT_RDWR);
++        close(c.fd);
++    }
++    c = Conn();
++}
++
++// deletes a file, or a folder with all in it
++bool removeTree(IStorage *sd, const std::string &path, int depth = 0)
++{
++    std::vector<std::pair<std::string, bool>> entries;
++    if (depth < 32 && sd->list(path.c_str(), [&entries](const char *name, bool isDir) { entries.push_back({name, isDir}); })) {
++        for (auto &e : entries) {
++            std::string sub = path == "/" ? "/" + e.first : path + "/" + e.first;
++            if (!(e.second ? removeTree(sd, sub, depth + 1) : sd->remove(sub.c_str())))
++                return false;
++        }
++    }
++    return sd->remove(path.c_str());
++}
++
++void progress(Conn &c)
++{
++    int pct = c.total ? (int)((c.total - c.left) * 100 / c.total) : 100;
++    if (pct / 5 != c.pct / 5) {
++        c.pct = pct;
++        char text[32];
++        snprintf(text, sizeof(text), " %d%%", pct);
++        setActivity((c.upload ? "Upload " : c.phase == Conn::Crc ? "Check " : "Download ") + c.name + text, true);
++    }
++}
++
++void finishUpload(Conn &c)
++{
++    IStorage *sd = storageFn();
++    c.file.reset();
++    c.upload = false;
++    std::string part = c.path + partSuffix;
++    if (sd->exists(c.path.c_str()))
++        sd->remove(c.path.c_str());
++    if (sd->rename(part.c_str(), c.path.c_str())) {
++        setActivity("Uploaded " + c.path + " (" + num(c.total) + " bytes)");
++        respond(c, 200, "OK");
++    } else {
++        sd->remove(part.c_str());
++        setActivity("Upload of " + c.name + " failed");
++        respond(c, 500, "Cannot save " + c.name);
++    }
++}
++
++bool authorized(const std::string &query, const std::string &auth, const std::string &cookie)
++{
++    if (code.empty())
++        return true; // no password: everyone may
++    if (param(query, "k") == code)
++        return true;
++    if (cookie.find("wui=" + code) != std::string::npos)
++        return true;
++    if (lower(auth.substr(0, 6)) == "basic ") {
++        std::string user = base64Decode(auth.substr(6));
++        size_t colon = user.find(':');
++        return colon != std::string::npos && user.substr(colon + 1) == code;
++    }
++    return false;
++}
++
++// a request's head is all there: what it asks for is done, or the upload started
++void handle(Conn &c, size_t headEnd)
++{
++    std::string rest = c.head.substr(headEnd + 4);
++    size_t lineEnd = c.head.find("\r\n");
++    std::string line = c.head.substr(0, lineEnd);
++    size_t sp1 = line.find(' '), sp2 = line.find(' ', sp1 + 1);
++    if (sp1 == std::string::npos || sp2 == std::string::npos)
++        return respond(c, 400, "Bad request");
++    std::string method = line.substr(0, sp1), target = line.substr(sp1 + 1, sp2 - sp1 - 1);
++    size_t q = target.find('?');
++    std::string url = target.substr(0, q), query = q == std::string::npos ? "" : target.substr(q + 1);
++    std::string auth, cookie;
++    long long length = -1;
++    size_t pos = lineEnd + 2;
++    while (pos < headEnd) {
++        size_t end = c.head.find("\r\n", pos);
++        std::string h = c.head.substr(pos, end - pos);
++        size_t colon = h.find(':');
++        if (colon != std::string::npos) {
++            std::string name = lower(h.substr(0, colon)), value = h.substr(colon + 1);
++            value.erase(0, value.find_first_not_of(" \t"));
++            if (name == "content-length")
++                length = atoll(value.c_str());
++            else if (name == "authorization")
++                auth = value;
++            else if (name == "cookie")
++                cookie = value;
++        }
++        pos = end + 2;
++    }
++    c.head.clear();
++    lv_display_trigger_activity(nullptr); // the device stays awake while it's being used
++
++    if (url == "/favicon.ico")
++        return respond(c, 204, "");
++    if (url == "/api/ping")
++        return respond(c, 204, "");
++    if (!authorized(query, auth, cookie))
++        return respond(c, 401, "Log in with the password the T-Deck shows (any user name).", "text/plain; charset=utf-8",
++                       "WWW-Authenticate: Basic realm=\"WSHTF WUI\", charset=\"UTF-8\"\r\n");
++    if (url == "/" && !param(query, "k").empty())
++        return respond(c, 302, "", "text/plain", "Set-Cookie: wui=" + code + "; Path=/; HttpOnly\r\nLocation: /\r\n");
++    if (url == "/" || url == "/index.html")
++        return respond(c, 200, std::string(page, sizeof(page) - 1), "text/html; charset=utf-8",
++                       "Set-Cookie: wui=" + code + "; Path=/; HttpOnly\r\n");
++
++    if (url == "/logo.png" && method == "GET") {
++        std::string png = logoPng ? logoPng() : "";
++        return png.empty() ? respond(c, 404, "No logo") : respond(c, 200, png, "image/png");
++    }
++
++    IStorage *sd = storageFn ? storageFn() : nullptr;
++    if (!sd)
++        return respond(c, 503, "No SD card");
++    std::string path = param(query, "path");
++    if (url == "/api/info" && method == "GET") {
++        StorageInfo info;
++        std::string text = "{}";
++        if (sd->info(info) && info.statsValid)
++            text = "{\"total\":" + num(info.size) + ",\"free\":" + num(info.free) + "}";
++        return respond(c, 200, text, "application/json");
++    }
++    if (url == "/api/log" && method == "POST") {
++        // a line from the page, for the screen (what a firmware update is about to do)
++        std::string text = param(query, "text").substr(0, 120);
++        if (!text.empty())
++            setActivity(text);
++        return respond(c, 200, "OK");
++    }
++    if (url == "/api/rename" && method == "POST") {
++        std::string from = param(query, "from"), to = param(query, "to");
++        if (!cleanPath(from) || !cleanPath(to) || from == "/" || to == "/")
++            return respond(c, 400, "Bad name");
++        if (sd->exists(to.c_str()))
++            return respond(c, 409, baseName(to) + " is already there");
++        if (!sd->rename(from.c_str(), to.c_str()))
++            return respond(c, 500, "Cannot rename " + baseName(from));
++        setActivity("Renamed " + from + " to " + to);
++        return respond(c, 200, "OK");
++    }
++    if (!cleanPath(path))
++        return respond(c, 400, "Bad path");
++
++    if (url == "/api/list" && method == "GET") {
++        std::string out = "{\"path\":" + json(path) + ",\"entries\":[";
++        size_t n = 0;
++        bool ok = sd->listSized(path.c_str(), [&out, &n](const char *name, bool isDir, uint64_t size) {
++            if (n++ >= maxEntries)
++                return;
++            out += (n > 1 ? ",[" : "[") + json(name) + (isDir ? ",1," : ",0,") + num(size) + "]";
++        });
++        if (!ok)
++            return respond(c, 404, "No folder " + path);
++        out += n > maxEntries ? "],\"more\":true}" : "]}";
++        return respond(c, 200, out, "application/json");
++    }
++    if (url == "/api/file" && method == "GET") {
++        c.file = sd->open(path.c_str(), OpenMode::Read);
++        if (!c.file)
++            return respond(c, 404, "No file " + path);
++        c.name = baseName(path);
++        c.total = c.left = c.file->size();
++        c.gen = sd->generation();
++        std::string extra;
++        if (param(query, "dl") == "1")
++            extra = "Content-Disposition: attachment; filename*=UTF-8''" + urlEncode(c.name) + "\r\n";
++        c.out = header(200, mimeType(c.name), c.total, extra);
++        c.outPos = 0;
++        c.pct = -1;
++        c.phase = Conn::Send;
++        progress(c);
++        return;
++    }
++    if (url == "/api/crc" && method == "GET") {
++        // the CRC-32 of the file as it is on the card, read in slices (step); with expect=<hex> the
++        // screen also says whether it's the same as the browser's
++        c.file = sd->open(path.c_str(), OpenMode::Read);
++        if (!c.file)
++            return respond(c, 404, "No file " + path);
++        c.path = path;
++        c.name = baseName(path);
++        c.total = c.left = c.file->size();
++        c.gen = sd->generation();
++        c.crc = 0;
++        c.expect = lower(param(query, "expect"));
++        c.pct = -1;
++        c.phase = Conn::Crc;
++        progress(c);
++        return;
++    }
++    if (url == "/api/file" && method == "PUT") {
++        if (path == "/" || baseName(path).empty())
++            return respond(c, 400, "Bad name");
++        if (length < 0)
++            return respond(c, 411, "Length required");
++        c.file = sd->open((path + partSuffix).c_str(), OpenMode::Write);
++        if (!c.file)
++            return respond(c, 500, "Cannot write in " + path.substr(0, path.find_last_of('/') + 1));
++        c.path = path;
++        c.name = baseName(path);
++        c.upload = true;
++        c.gen = sd->generation();
++        c.total = c.left = length;
++        c.pct = -1;
++        c.phase = Conn::Body;
++        progress(c);
++        if (!rest.empty()) {
++            size_t n = std::min<uint64_t>(rest.size(), c.left);
++            if (c.file->write(rest.data(), n) != (int32_t)n)
++                return closeConn(c);
++            c.left -= n;
++        }
++        if (!c.left)
++            finishUpload(c);
++        return;
++    }
++    if (url == "/api/mkdir" && method == "POST") {
++        if (sd->exists(path.c_str()))
++            return respond(c, 409, baseName(path) + " is already there");
++        if (!sd->mkdir(path.c_str()))
++            return respond(c, 500, "Cannot make " + baseName(path));
++        setActivity("New folder " + path);
++        return respond(c, 200, "OK");
++    }
++    if (url == "/api/delete" && method == "POST") {
++        if (path == "/")
++            return respond(c, 400, "Not the whole card");
++        if (!sd->exists(path.c_str()))
++            return respond(c, 404, "No " + path);
++        if (!removeTree(sd, path))
++            return respond(c, 500, "Cannot delete all of " + baseName(path));
++        setActivity("Deleted " + path);
++        return respond(c, 200, "OK");
++    }
++    respond(c, 404, "Not found");
++}
++
++bool wouldBlock(void)
++{
++    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
++}
++
++// one step of a connection; true when bytes went through
++bool step(Conn &c)
++{
++    if (c.file) {
++        IStorage *sd = storageFn ? storageFn() : nullptr;
++        if (!sd || sd->generation() != c.gen) { // the card was pulled out or mounted again
++            closeConn(c);
++            return true;
++        }
++    }
++    if (c.phase == Conn::Head) {
++        ssize_t n = recv(c.fd, buf.data(), buf.size(), 0);
++        if (n == 0 || (n < 0 && !wouldBlock())) {
++            closeConn(c);
++            return true;
++        }
++        if (n < 0)
++            return false;
++        c.head.append(buf.data(), n);
++        size_t end = c.head.find("\r\n\r\n");
++        if (end != std::string::npos)
++            handle(c, end);
++        else if (c.head.size() > maxHead)
++            respond(c, 431, "Request too large");
++        return true;
++    }
++    if (c.phase == Conn::Body) {
++        ssize_t n = recv(c.fd, buf.data(), std::min<uint64_t>(buf.size(), c.left), 0);
++        if (n == 0 || (n < 0 && !wouldBlock())) {
++            closeConn(c);
++            return true;
++        }
++        if (n < 0)
++            return false;
++        if (c.file->write(buf.data(), n) != (int32_t)n) {
++            c.file.reset();
++            storageFn()->remove((c.path + partSuffix).c_str());
++            c.upload = false;
++            setActivity("Upload of " + c.name + " failed: SD card full?");
++            respond(c, 500, "Cannot write " + c.name + ": is the SD card full?");
++            return true;
++        }
++        c.left -= n;
++        progress(c);
++        if (!c.left)
++            finishUpload(c);
++        return true;
++    }
++    if (c.phase == Conn::Crc) {
++        int32_t n = c.left ? c.file->read(buf.data(), std::min<uint64_t>(buf.size(), c.left)) : 0;
++        if (c.left && n <= 0) {
++            c.file.reset();
++            setActivity("Check of " + c.path + " failed: cannot read it");
++            respond(c, 500, "Cannot read " + c.name);
++            return true;
++        }
++        if (n > 0) {
++            c.crc = crc32(c.crc, (const uint8_t *)buf.data(), n);
++            c.left -= n;
++            progress(c);
++        }
++        if (!c.left) {
++            c.file.reset();
++            char hex[12];
++            snprintf(hex, sizeof(hex), "%08lx", (unsigned long)c.crc);
++            if (c.expect.empty())
++                setActivity("Checked " + c.path + ": CRC-32 " + hex);
++            else if (c.expect == hex)
++                setActivity("Checked " + c.path + ": OK, CRC-32 " + hex + " as in the browser");
++            else
++                setActivity("Check of " + c.path + " FAILED: CRC-32 " + hex + ", the browser has " + c.expect);
++            respond(c, 200, "{\"crc\":" + num(c.crc) + ",\"size\":" + num(c.total) + "}", "application/json");
++        }
++        return true;
++    }
++    // sending
++    if (c.outPos >= c.out.size()) {
++        if (c.left && c.file) {
++            int32_t n = c.file->read(buf.data(), std::min<uint64_t>(buf.size(), c.left));
++            if (n <= 0) {
++                setActivity("Download of " + c.name + " failed");
++                closeConn(c);
++                return true;
++            }
++            c.out.assign(buf.data(), n);
++            c.outPos = 0;
++            c.left -= n;
++            progress(c);
++        } else {
++            if (c.file)
++                setActivity("Downloaded " + c.name);
++            closeConn(c);
++            return true;
++        }
++    }
++    ssize_t n = send(c.fd, c.out.data() + c.outPos, c.out.size() - c.outPos, MSG_NOSIGNAL);
++    if (n < 0 && !wouldBlock()) {
++        if (c.file)
++            setActivity("Download of " + c.name + " broken off");
++        c.file.reset();
++        closeConn(c);
++        return true;
++    }
++    if (n <= 0)
++        return false;
++    c.outPos += n;
++    return true;
++}
++
++bool acceptNew(void)
++{
++    bool any = false;
++    for (Conn &c : conns) {
++        if (c.fd >= 0)
++            continue;
++        struct sockaddr_in addr = {};
++        socklen_t len = sizeof(addr);
++        int fd = accept(listenFd, (struct sockaddr *)&addr, &len);
++        if (fd < 0)
++            break;
++        if (addr.sin_family == AF_INET)
++            sawAddress(addr.sin_addr.s_addr);
++        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
++        c = Conn();
++        c.fd = fd;
++        c.last = lv_tick_get();
++        any = true;
++    }
++    return any;
++}
++
++#if defined(ARDUINO_ARCH_ESP32)
++bool ownWifi = false, mdnsOn = false;
++
++void startMdns(void)
++{
++#ifdef WUI_MDNS
++    if (!mdnsOn && MDNS.begin(hostName)) {
++        MDNS.addService("http", "tcp", portNo ? portNo : 80);
++        mdnsOn = true;
++    }
++#endif
++}
++#endif
++} // namespace
++
++#if defined(ARCH_PORTDUINO)
++bool wifiShared(void)
++{
++    return true;
++}
++bool startHotspot(const char *, const char *)
++{
++    return true;
++}
++void stopWifi(void) {}
++Wifi wifi(void)
++{
++    return Wifi::Shared;
++}
++int stations(void)
++{
++    return 0;
++}
++
++// the computer's first address on a network (not the loopback)
++std::string ip(void)
++{
++    struct ifaddrs *list = nullptr;
++    std::string found = "127.0.0.1";
++    if (getifaddrs(&list) == 0) {
++        for (struct ifaddrs *a = list; a; a = a->ifa_next) {
++            if (a->ifa_addr && a->ifa_addr->sa_family == AF_INET && (a->ifa_flags & IFF_UP) && !(a->ifa_flags & IFF_LOOPBACK)) {
++                char text[INET_ADDRSTRLEN];
++                inet_ntop(AF_INET, &((struct sockaddr_in *)a->ifa_addr)->sin_addr, text, sizeof(text));
++                found = text;
++                break;
++            }
++        }
++        freeifaddrs(list);
++    }
++    return found;
++}
++#else
++bool wifiShared(void)
++{
++    return !ownWifi && WiFi.getMode() != WIFI_OFF;
++}
++
++bool startHotspot(const char *ssid, const char *psk)
++{
++    if (wifiShared())
++        return true;
++    stopWifi();
++    WiFi.persistent(false);
++    if (!WiFi.mode(WIFI_AP))
++        return false;
++    ownWifi = true;
++    WiFi.setSleep(false);
++    if (!WiFi.softAP(ssid, psk && *psk ? psk : nullptr)) { // no psk: an open hotspot
++        stopWifi();
++        return false;
++    }
++    ILOG_INFO("WUI: hotspot %s", ssid);
++    startMdns();
++    return true;
++}
++
++void stopWifi(void)
++{
++    if (!ownWifi)
++        return;
++#ifdef WUI_MDNS
++    if (mdnsOn)
++        MDNS.end();
++#endif
++    mdnsOn = false;
++    if (WiFi.getMode() & WIFI_AP)
++        WiFi.softAPdisconnect(true);
++    WiFi.disconnect(true);
++    WiFi.mode(WIFI_OFF);
++    ownWifi = false;
++    ILOG_INFO("WUI: WiFi off");
++}
++
++Wifi wifi(void)
++{
++    if (!ownWifi)
++        return WiFi.getMode() == WIFI_OFF ? Wifi::Off : Wifi::Shared;
++    if (WiFi.getMode() & WIFI_AP)
++        return Wifi::Hotspot;
++    wl_status_t s = WiFi.status();
++    if (s == WL_CONNECTED) {
++        startMdns();
++        return Wifi::Connected;
++    }
++    return s == WL_CONNECT_FAILED || s == WL_NO_SSID_AVAIL ? Wifi::Failed : Wifi::Connecting;
++}
++
++std::string ip(void)
++{
++    IPAddress a;
++    if ((WiFi.getMode() & WIFI_AP) && (ownWifi || WiFi.status() != WL_CONNECTED))
++        a = WiFi.softAPIP();
++    else if (WiFi.status() == WL_CONNECTED)
++        a = WiFi.localIP();
++    return a == IPAddress((uint32_t)0) ? "" : std::string(a.toString().c_str());
++}
++
++int stations(void)
++{
++    return WiFi.getMode() & WIFI_AP ? WiFi.softAPgetStationNum() : 0;
++}
++#endif
++
++int browsers(void)
++{
++    int n = 0;
++    for (const Seen &s : seen)
++        n += s.at && lv_tick_elaps(s.at) <= seenMs;
++    return n;
++}
++
++void setLogo(std::string (*png)(void))
++{
++    logoPng = png;
++}
++
++bool start(IStorage *(*storage)(void), const std::string &password)
++{
++    stop();
++    for (Seen &s : seen)
++        s = Seen();
++    storageFn = storage;
++    code = password;
++    logLines.clear();
++    logProgress = false;
++    logVer++;
++    buf.resize(chunk);
++    for (int p : {80, 8080}) {
++        int fd = socket(AF_INET, SOCK_STREAM, 0);
++        if (fd < 0)
++            return false;
++        int one = 1;
++        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++        struct sockaddr_in addr = {};
++        addr.sin_family = AF_INET;
++        addr.sin_port = htons(p);
++        addr.sin_addr.s_addr = htonl(INADDR_ANY);
++        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(fd, 4) == 0) {
++            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
++            listenFd = fd;
++            portNo = p;
++            ILOG_INFO("WUI: web server on port %d", p);
++            return true;
++        }
++        close(fd);
++    }
++    ILOG_WARN("WUI: no port for the web server");
++    return false;
++}
++
++void stop(void)
++{
++    for (Conn &c : conns)
++        if (c.fd >= 0)
++            closeConn(c);
++    if (listenFd >= 0)
++        close(listenFd);
++    listenFd = -1;
++    portNo = 0;
++    std::vector<char>().swap(buf);
++}
++
++bool running(void)
++{
++    return listenFd >= 0;
++}
++
++int port(void)
++{
++    return portNo;
++}
++
++bool poll(uint32_t budgetMs)
++{
++    if (listenFd < 0)
++        return false;
++    uint32_t start = lv_tick_get();
++    bool any = false;
++    for (;;) {
++        bool moved = acceptNew();
++        for (Conn &c : conns) {
++            if (c.fd >= 0 && step(c)) {
++                c.last = lv_tick_get();
++                moved = true;
++            }
++        }
++        any |= moved;
++        if (!moved || lv_tick_elaps(start) >= budgetMs)
++            break;
++    }
++    for (Conn &c : conns)
++        if (c.fd >= 0 && lv_tick_elaps(c.last) > idleMs)
++            closeConn(c);
++    return any;
++}
++
++bool activityChanged(void)
++{
++    bool changed = actNew;
++    actNew = false;
++    return changed;
++}
++
++const std::string &activity(void)
++{
++    return act;
++}
++
++const std::deque<std::string> &opLog(void)
++{
++    return logLines;
++}
++
++uint32_t opLogVersion(void)
++{
++    return logVer;
++}
++} // namespace wui
++
++#else
++
++namespace wui
++{
++static const std::string none;
++bool wifiShared(void)
++{
++    return false;
++}
++bool startHotspot(const char *, const char *)
++{
++    return false;
++}
++void stopWifi(void) {}
++Wifi wifi(void)
++{
++    return Wifi::Off;
++}
++std::string ip(void)
++{
++    return "";
++}
++int stations(void)
++{
++    return 0;
++}
++int browsers(void)
++{
++    return 0;
++}
++void setLogo(std::string (*)(void)) {}
++bool start(IStorage *(*)(void), const std::string &)
++{
++    return false;
++}
++void stop(void) {}
++bool running(void)
++{
++    return false;
++}
++int port(void)
++{
++    return 0;
++}
++bool poll(uint32_t)
++{
++    return false;
++}
++bool activityChanged(void)
++{
++    return false;
++}
++const std::string &activity(void)
++{
++    return none;
++}
++const std::deque<std::string> &opLog(void)
++{
++    static const std::deque<std::string> empty;
++    return empty;
++}
++uint32_t opLogVersion(void)
++{
++    return 0;
++}
++} // namespace wui
++
++#endif
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+index 066e9354b3c0dd5d963b886748ae54d4038a088e..7f718fc0a6a3180a01d00d065f1ccfb99df3245d 100644
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -31,6 +31,7 @@
+ #include "lv_i18n.h"
+ #include "lvgl_private.h"
+ #include "comms/UsbSdMsc.h"
++#include "comms/WuiServer.h"
+ #include "storage/IStorage.h"
+ #include "storage/MapStorage.h"
+ #include "styles.h"
+@@ -56,6 +57,9 @@
+ #include <new>
+ #ifdef ESP_PLATFORM
+ #include <esp_heap_caps.h>
++#include <esp_random.h>
++#include <esp_system.h>
++#endif
+ #include <climits>
+ #include <map>
+ #include <random>
+@@ -203,6 +207,7 @@ static bool lastAppTile(lv_obj_t *obj)
+ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+ {
+         TFTView_320x240::lovedOnesKey(indev, key) ||
++        TFTView_320x240::notesKey(indev, key) || TFTView_320x240::usbCopyKey(indev, key) ||
+         return 0; // used up
+     bool slide = key == 'a' || key == 'A' || key == 'd' || key == 'D';
+     bool up = key == 'w' || key == 'W' || key == 'k' || key == 'K';
+@@ -244,6 +249,7 @@ static void keypadRead(lv_indev_t *indev, lv_indev_data_t *data)
+     }
+ }
+ 
++// the trackball (an encoder) goes to Notes, USB copy or the WUI while it's open
+ static std::map<lv_indev_t *, lv_indev_read_cb_t> encoderHooks;
+ 
+ static void encoderRead(lv_indev_t *indev, lv_indev_data_t *data)
+@@ -256,6 +262,7 @@ static void encoderRead(lv_indev_t *indev, lv_indev_data_t *data)
+     }
+     TFTView_320x240::notesEncoder(indev, data);
+     TFTView_320x240::usbCopyEncoder(indev, data);
++    TFTView_320x240::wuiEncoder(indev, data);
+     // the key held down, kept on every read (also when the focus isn't on a board), so a key counts once when
+     // it goes down: the driver reports the press on every read while it's held (every 33 ms), and each of
+     // those as an Enter would pick a piece and let go of it again
+@@ -1222,6 +1229,13 @@ static void putBe32(std::vector<uint8_t> &v, uint32_t x)
+ }
+ 
+ /**
++ * @brief a logo image (RGB565A8, as all of them are) as a PNG file (RGBA, deflate without compression);
++ *        bg: on that background, without transparency
++ */
++static std::vector<uint8_t> logoPng(const lv_image_dsc_t *img, const lv_color_t *bg = nullptr)
++{
++    if (!img || !img->data || img->header.cf != LV_COLOR_FORMAT_RGB565A8 || !img->header.w || !img->header.h)
++        return {};
+     const uint32_t w = img->header.w, h = img->header.h, pitch = img->header.stride / 2;
+     const uint16_t *rgb = (const uint16_t *)img->data;
+     const uint8_t *alpha = img->data + img->header.stride * h;
+@@ -1231,6 +1245,15 @@ static void putBe32(std::vector<uint8_t> &v, uint32_t x)
+         raw.push_back(0); // no filter
+         for (uint32_t x = 0; x < w; x++) {
+             uint16_t c = rgb[y * pitch + x];
++            uint8_t r = c >> 11, g = (c >> 5) & 0x3f, b = c & 0x1f, a = alpha[y * pitch + x];
++            uint8_t px[4] = {(uint8_t)(r << 3 | r >> 2), (uint8_t)(g << 2 | g >> 4), (uint8_t)(b << 3 | b >> 2), a};
++            if (bg) {
++                const uint8_t back[3] = {bg->red, bg->green, bg->blue};
++                for (int i = 0; i < 3; i++)
++                    px[i] = (px[i] * a + back[i] * (255 - a) + 127) / 255;
++                px[3] = 255;
++            }
++            raw.insert(raw.end(), px, px + 4);
+         }
+     }
+ 
+@@ -1264,6 +1287,23 @@ static void putBe32(std::vector<uint8_t> &v, uint32_t x)
+     chunk("IDAT", z);
+     chunk("IEND", {});
+     return png;
++}
++
++// a built-in logo's boot screen image as a PNG file
++static std::vector<uint8_t> builtinLogoPng(LogoKind kind)
++{
++    return logoPng(builtinLogo(kind, 0));
++}
++
++// the chosen boot logo as a PNG file, for the WUI's page: on the boot screen's background, as it's shown there
++static std::string bootLogoPng(void)
++{
++    lv_color_t bg = lv_color_hex(0x67ea94);
++    if (objects.boot_screen)
++        bg = lv_obj_get_style_bg_color(objects.boot_screen, LV_PART_MAIN);
++    std::vector<uint8_t> png = logoPng(logoImage(0), &bg);
++    return std::string(png.begin(), png.end());
++}
+ 
+ // a decoded logo: 4 bytes a pixel, R G B A
+ struct LogoPixels {
+@@ -25997,12 +26037,285 @@ void TFTView_320x240::ui_event_usb_copy(lv_event_t *e)
+     ucPoll(uc.poll); // the simulator's stick is there at once
+ }
+ 
++// "WUI": the SD card in a web browser, like the Launcher's WUI in AP mode. The T-Deck makes its own WiFi
++// hotspot and serves a page that goes through the card's folders, downloads, uploads (several files, also
++// dropped on the page), renames and deletes, and makes folders. The hotspot doesn't fit into the internal
++// RAM next to Bluetooth, so Bluetooth goes off first, and closing the WUI restarts the T-Deck to bring it
++// back; a first page says so before anything happens. The password, made at the first start, is the
++// hotspot's and the page's; the QR code joins the hotspot, and once someone is on it opens the page logged
++// in. WiFi the firmware has on already (and the simulator's computer) is used as it is, without all that.
++// The first page asks how: secure (the password as above) or without passwords at all (an open hotspot,
++// and the page lets everyone in). While it serves, a box at the bottom shows the file operations, a line
++// each, the newest at the bottom like a terminal (a firmware update: upload, check, rename, delete)
++bool wuiBluetoothOffDone(void) __attribute__((weak)); // asks for Bluetooth off, true once it is (firmware)
++void wuiRestart(void) __attribute__((weak));          // restarts the T-Deck (firmware)
++
++enum WuiStage { eWuiAsk, eWuiBluetoothOff, eWuiOn };
++
++static struct {
++    lv_obj_t *button, *panel, *secureBtn, *openBtn, *net, *codeTitle, *code, *help, *url, *devices, *act, *keys, *qr;
++    lv_obj_t *logBox, *log; // the file operations, scrolling up like a terminal
++    uint32_t logVer;
++    lv_timer_t *timer;
++    std::string password, apSsid, qrText, error;
++    WuiStage stage;
++    bool shared;     // on WiFi that was on already: no hotspot of our own, no restart
++    bool open;       // no passwords: an open hotspot, no login
++    bool restarting; // closed, waiting for the restart
++    uint32_t lastRefresh;
++} wuiApp;
++
++static void wuiSetText(lv_obj_t *label, const std::string &text)
++{
++    if (strcmp(lv_label_get_text(label), text.c_str()) != 0)
++        lv_label_set_text(label, text.c_str());
++}
++
++// why the T-Deck restarted last time, when that wasn't a normal restart; empty otherwise
++static std::string wuiLastRestart(void)
++{
++#ifdef ESP_PLATFORM
++    switch (esp_reset_reason()) {
++    case ESP_RST_PANIC:
++        return _("The last restart was a crash");
++    case ESP_RST_INT_WDT:
++    case ESP_RST_TASK_WDT:
++    case ESP_RST_WDT:
++        return _("The last restart was a watchdog (something hung)");
++    case ESP_RST_BROWNOUT:
++        return _("The last restart was a brownout (battery too weak?)");
++    default:
++        break;
++    }
++#endif
++    return "";
++}
++
++// what the screen shows, from the stage, the WiFi and the server now
++static void wuiRefresh(void)
++{
++    wuiApp.lastRefresh = lv_tick_get();
++    bool on = wuiApp.stage == eWuiOn && wuiApp.error.empty();
++    std::string ip = on && wui::running() ? wui::ip() : "";
++    std::string net, url, qr, help, keys;
++    char text[160];
++    if (wuiApp.restarting) {
++        net = _("Restarting...");
++    } else if (wuiApp.stage == eWuiAsk) {
++        net = wuiApp.shared ? _("The WUI shows the SD card in a web browser, on the WiFi that is on already.")
++                            : _("The WUI makes its own WiFi hotspot and shows the SD card in a web browser. "
++                                "Bluetooth goes off for it, and the T-Deck restarts when you close the WUI.");
++        net += "\n";
++        net += wuiApp.shared ? _("Secure: the page asks for a password. No passwords: anyone on the network can "
++                                 "use the SD card.")
++                             : _("Secure: WiFi and page need a password. No passwords: anyone nearby can use "
++                                 "the SD card.");
++        keys = _("Enter/S secure, N no passwords, Esc back");
++    } else if (wuiApp.stage == eWuiBluetoothOff) {
++        net = _("Turning Bluetooth off...");
++        keys = _("Esc closes and restarts the T-Deck");
++    } else {
++        if (!wuiApp.error.empty()) {
++            net = wuiApp.error;
++        } else if (wuiApp.shared) {
++#ifdef ARCH_PORTDUINO
++            net = _("On this computer's network");
++#else
++            net = ip.empty() ? _("Meshtastic's WiFi, not connected yet") : _("On Meshtastic's WiFi");
++#endif
++        } else {
++            lv_snprintf(text, sizeof(text), wuiApp.open ? _("Open hotspot %s") : _("Hotspot %s"),
++                        wuiApp.apSsid.c_str());
++            net = text;
++        }
++        keys = wuiApp.shared || !wuiRestart ? _("Esc closes") : _("Esc closes, then restarts");
++    }
++    if (!ip.empty()) {
++        url = "http://" + ip;
++        if (wui::port() != 80)
++            url += ":" + std::to_string(wui::port());
++    }
++    if (on && !wuiApp.shared && wui::stations() == 0) {
++        qr = wuiApp.open ? "WIFI:T:nopass;S:" + wuiApp.apSsid + ";;"
++                         : "WIFI:T:WPA;S:" + wuiApp.apSsid + ";P:" + wuiApp.password + ";;";
++        help = _("Scan to join the hotspot, then open the address below");
++    } else if (!url.empty()) {
++        qr = wuiApp.open ? url + "/" : url + "/?k=" + wuiApp.password;
++        help = _("Scan the code, or open the address below");
++    }
++    // serving: the log box takes the bottom, the keys go below the help
++    bool showLog = wuiApp.stage == eWuiOn && !wuiApp.restarting;
++    if (showLog && !keys.empty()) {
++        help = help.empty() ? keys : help + "\n" + keys;
++        keys.clear();
++    }
++    lv_obj_set_hidden(wuiApp.logBox, !showLog);
++    lv_obj_set_hidden(wuiApp.act, showLog);
++    wuiSetText(wuiApp.net, net);
++    wuiSetText(wuiApp.help, help);
++    wuiSetText(wuiApp.url, url);
++    // how many are connected: on our hotspot the devices on it, on shared WiFi those that use the page
++    std::string devices;
++    if (on && wui::running()) {
++        int n = wuiApp.shared ? wui::browsers() : wui::stations();
++        lv_snprintf(text, sizeof(text), _("Connected: %d"), n);
++        devices = text;
++    }
++    wuiSetText(wuiApp.devices, devices);
++    // the address in a smaller font when it doesn't fit next to the count (a long address and port)
++    lv_point_t urlSize, devSize;
++    lv_text_get_size(&urlSize, url.c_str(), &ui_font_montserrat_16, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
++    lv_text_get_size(&devSize, devices.c_str(), lv_obj_get_style_text_font(wuiApp.devices, LV_PART_MAIN), 0, 0,
++                     LV_COORD_MAX, LV_TEXT_FLAG_NONE);
++    const lv_font_t *urlFont = devices.empty() || urlSize.x + devSize.x + 12 <= lv_obj_get_width(wuiApp.url)
++                                   ? &ui_font_montserrat_16
++                                   : &ui_font_montserrat_14;
++    if (lv_obj_get_style_text_font(wuiApp.url, LV_PART_MAIN) != urlFont)
++        lv_obj_set_style_text_font(wuiApp.url, urlFont, LV_PART_MAIN | LV_STATE_DEFAULT);
++    wuiSetText(wuiApp.keys, keys);
++    wuiSetText(wuiApp.codeTitle, !on               ? ""
++                                 : wuiApp.open     ? _("No passwords at all")
++                                 : wuiApp.shared   ? _("Password, any user name:")
++                                                   : _("WiFi and login password:"));
++    wuiSetText(wuiApp.code, on && !wuiApp.open ? wuiApp.password : "");
++    // the text of the first page takes the whole width, as there's no QR code next to it yet
++    lv_obj_t *panel = wuiApp.panel;
++    int32_t netW = wuiApp.stage == eWuiAsk ? lv_obj_get_width(panel) - 16 : lv_obj_get_x(wuiApp.qr) - 14;
++    if (lv_obj_get_width(wuiApp.net) != netW)
++        lv_obj_set_width(wuiApp.net, netW);
++    if (qr != wuiApp.qrText) {
++        wuiApp.qrText = qr;
++        if (!qr.empty())
++            lv_qrcode_update(wuiApp.qr, qr.c_str(), qr.size());
++        lv_obj_set_hidden(wuiApp.qr, qr.empty());
++    }
++    bool asking = wuiApp.stage == eWuiAsk && !wuiApp.restarting;
++    lv_obj_set_hidden(wuiApp.secureBtn, !asking);
++    lv_obj_set_hidden(wuiApp.openBtn, !asking);
++}
++
++// the hotspot (unless WiFi was on already), then the server
++static void wuiServe(void)
++{
++    wuiApp.stage = eWuiOn;
++    wuiApp.error.clear();
++    std::string password = wuiApp.open ? "" : wuiApp.password;
++    if (!wuiApp.shared && !wui::startHotspot(wuiApp.apSsid.c_str(), password.c_str()))
++        wuiApp.error = _("The WiFi hotspot can't start");
++    else if (!wui::start(sdCard, password))
++        wuiApp.error = _("The web server can't start");
++    wui::setLogo(bootLogoPng);
++    wuiSetText(wuiApp.act, "");
++    wuiRefresh();
++}
++
++// the first page answered (open: without passwords): Bluetooth off (where the firmware can do that), then the
++// hotspot
++static void wuiStart(bool open)
++{
++    if (wuiApp.stage != eWuiAsk || wuiApp.restarting)
++        return;
++    wuiApp.open = open;
++    if (wuiApp.shared)
++        wuiServe();
++    else if (wuiBluetoothOffDone && !wuiBluetoothOffDone()) {
++        wuiApp.stage = eWuiBluetoothOff;
++        wuiRefresh();
++    } else {
++        wuiServe();
++    }
++}
++
++static void wuiClose(void)
++{
++    if (wuiApp.restarting)
++        return;
++    wui::stop();
++    wui::stopWifi();
++    if (wuiApp.stage != eWuiAsk && !wuiApp.shared && wuiRestart) {
++        // Bluetooth is off until the restart
++        wuiApp.restarting = true;
++        wuiRefresh();
++        wuiRestart();
++        return;
++    }
++    lv_timer_pause(wuiApp.timer);
++    lv_obj_set_hidden(wuiApp.panel, true);
++    lv_group_focus_obj(wuiApp.button);
++}
++
++// the server's work in slices, waiting for Bluetooth to go off, the screen every half second
++static void wuiTick(lv_timer_t *timer)
++{
++    if (wuiApp.stage == eWuiBluetoothOff && !wuiApp.restarting && wuiBluetoothOffDone())
++        wuiServe();
++    wui::poll(30);
++    if (wui::activityChanged())
++        wuiSetText(wuiApp.act, wui::activity());
++    if (wui::opLogVersion() != wuiApp.logVer) {
++        wuiApp.logVer = wui::opLogVersion();
++        std::string text;
++        for (const std::string &line : wui::opLog())
++            text += (text.empty() ? "" : "\n") + line;
++        lv_label_set_text(wuiApp.log, text.empty() ? _("File operations show here") : text.c_str());
++        lv_obj_update_layout(wuiApp.logBox);
++        lv_obj_scroll_to_y(wuiApp.logBox, 1000000, LV_ANIM_OFF); // the newest line in view
++    }
++    if (lv_tick_elaps(wuiApp.lastRefresh) > 500)
++        wuiRefresh();
++}
++
++/**
++ * @brief keys: Enter (Space, S, the trackball pressed) starts it secure, N without passwords, Esc (Q) closes
++ */
++static void wuiInput(uint32_t key)
++{
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    if (k == 'q' || key == LV_KEY_ESC)
++        wuiClose();
++    else if (key == LV_KEY_ENTER || k == ' ' || k == '\r' || k == '\n' || k == 's')
++        wuiStart(false);
++    else if (k == 'n')
++        wuiStart(true);
++}
++
++static bool wuiActive(bool locked)
++{
++    return wuiApp.panel && !lv_obj_is_hidden(wuiApp.panel) && !locked;
++}
++
++bool TFTView_320x240::wuiKey(lv_indev_t *indev, uint32_t key)
++{
++    if (!wuiActive(screenLocked))
++        return false;
++    wuiInput(key);
++    return true;
++}
++
++// the trackball: pressed it's Enter
++bool TFTView_320x240::wuiEncoder(lv_indev_t *indev, lv_indev_data_t *data)
++{
++    if (!wuiActive(screenLocked))
++        return false;
++    if (data->state == LV_INDEV_STATE_PRESSED && data->key == LV_KEY_ENTER)
++        wuiInput(LV_KEY_ENTER);
++    if (data->enc_diff || data->state == LV_INDEV_STATE_PRESSED)
++        lv_display_trigger_activity(lv_display_get_default());
++    data->enc_diff = 0;
++    data->state = LV_INDEV_STATE_RELEASED;
++    data->key = 0;
++    return true;
++}
++
+ // the icon: the letters HTTP, in the 36 x 36 design
++static bool wuiIconShape(float x, float y)
++{
+     constexpr float half = 1.25f, top = 11 + half, bottom = 25 - half, mid = 18, letter = 7.4f, gap = 1.4f;
+     constexpr float x0 = (36 - (4 * letter + 3 * gap)) / 2;
+     auto line = [x, y](float x1, float y1, float x2, float y2) { return ucSegmentDistance(x, y, x1, y1, x2, y2) < half; };
+     float l = x0 + half, r = x0 + letter - half; // H
+     if (line(l, top, l, bottom) || line(r, top, r, bottom) || line(l, mid, r, mid))
++        return true;
+     for (int i = 1; i <= 2; i++) { // T T
+         l = x0 + i * (letter + gap) + half;
+         r = x0 + i * (letter + gap) + letter - half;
+@@ -26015,6 +26328,134 @@ void TFTView_320x240::ui_event_usb_copy(lv_event_t *e)
+     if (line(l, top, l, bottom) || line(l, top, bx, top) || line(l, cy + radius, bx, cy + radius))
+         return true;
+     return x >= bx && fabsf(std::hypot(x - bx, y - cy) - radius) < half;
++}
++
++void TFTView_320x240::createWuiButton(void)
++{
++    static lv_image_dsc_t icon;
++    wuiApp.button = createAppTile(shapeIcon(icon, wuiIconShape), _("WUI"), ui_event_wui);
++}
++
++/**
++ * @brief the WUI over the whole screen: the title and close on top, below them the text of the stage
++ *        (with Start on the first page) and the QR code on the right; then the password, the address to
++ *        open, what the server did last and the keys
++ */
++void TFTView_320x240::createWui(void)
++{
++    lv_obj_t *panel = wuiApp.panel = lv_obj_create(objects.main_screen);
++    lv_obj_set_pos(panel, 0, 0);
++    lv_obj_set_size(panel, LV_PCT(100), LV_PCT(100));
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_update_layout(panel);
++    int32_t w = lv_obj_get_width(panel), h = lv_obj_get_height(panel);
++
++    constexpr int32_t gap = 6, bh = 28, qrSize = 112, qrQuiet = 4;
++    int32_t qrX = w - gap - qrSize - 2 * qrQuiet, textW = qrX - 2 * gap;
++    lv_obj_t *title = lv_label_create(panel);
++    lv_label_set_text(title, _("WUI: the SD card in a browser"));
++    lv_obj_set_style_text_font(title, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(title, gap + 2, gap + 6);
++    auto noKeys = [](lv_event_t *e) {}; // the keys go to wuiInput (wuiKey)
++    kcButton(panel, "X", w - gap - 36, gap, 36, bh, [](lv_event_t *e) { wuiClose(); }, noKeys);
++
++    wuiApp.qr = lv_qrcode_create(panel);
++    lv_qrcode_set_size(wuiApp.qr, qrSize);
++    lv_qrcode_set_dark_color(wuiApp.qr, lv_color_black());
++    lv_qrcode_set_light_color(wuiApp.qr, lv_color_white());
++    lv_obj_set_style_border_color(wuiApp.qr, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(wuiApp.qr, qrQuiet, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(wuiApp.qr, qrX, 40);
++    lv_obj_set_hidden(wuiApp.qr, true);
++
++    wuiApp.net = ecLabel(panel, "", gap + 2, 42, textW);
++    lv_label_set_long_mode(wuiApp.net, LV_LABEL_LONG_WRAP);
++    wuiApp.secureBtn =
++        kcButton(panel, _("Secure"), gap, 160, 100, bh, [](lv_event_t *e) { wuiStart(false); }, noKeys);
++    wuiApp.openBtn =
++        kcButton(panel, _("No passwords"), 2 * gap + 100, 160, 130, bh, [](lv_event_t *e) { wuiStart(true); }, noKeys);
++    wuiApp.codeTitle = ecLabel(panel, "", gap + 2, 76, textW);
++    wuiApp.code = ecLabel(panel, "", gap + 2, 90, textW);
++    lv_obj_set_style_text_font(wuiApp.code, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(wuiApp.code, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
++    wuiApp.help = ecLabel(panel, "", gap + 2, 116, textW);
++    lv_label_set_long_mode(wuiApp.help, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_color(wuiApp.help, lv_color_hex(0xffa0a0a0), LV_PART_MAIN | LV_STATE_DEFAULT);
++    wuiApp.url = ecLabel(panel, "", gap + 2, 166, w - 2 * gap - 4);
++    lv_obj_set_style_text_font(wuiApp.url, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(wuiApp.url, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
++    // the number of connected devices, right of the address
++    wuiApp.devices = lv_label_create(panel);
++    lv_label_set_text(wuiApp.devices, "");
++    lv_obj_set_align(wuiApp.devices, LV_ALIGN_TOP_RIGHT);
++    lv_obj_set_pos(wuiApp.devices, -(gap + 2), 169);
++    lv_obj_set_style_text_color(wuiApp.devices, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
++    wuiApp.act = ecLabel(panel, "", gap + 2, 192, w - 2 * gap - 4);
++    // the log: three lines in view, it scrolls (also with a finger) to the older ones
++    constexpr int32_t logY = 186;
++    lv_obj_t *box = wuiApp.logBox = lv_obj_create(panel);
++    lv_obj_remove_style_all(box);
++    lv_obj_set_pos(box, gap, logY);
++    lv_obj_set_size(box, w - 2 * gap, h - gap - logY);
++    lv_obj_set_style_bg_color(box, lv_color_hex(0xff0e1013), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(box, lv_color_hex(0xff3a4049), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(box, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(box, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_hor(box, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_ver(box, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scroll_dir(box, LV_DIR_VER);
++    lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
++    lv_obj_set_click_focusable(box, false);
++    lv_obj_set_scroll_elastic(box, false);
++    lv_obj_set_hidden(box, true);
++    wuiApp.log = lv_label_create(box);
++    lv_obj_set_width(wuiApp.log, LV_PCT(100));
++    lv_label_set_long_mode(wuiApp.log, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(wuiApp.log, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(wuiApp.log, lv_color_hex(0xffd0d4da), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(wuiApp.log, _("File operations show here"));
++    wuiApp.logVer = wui::opLogVersion();
++    wuiApp.keys = ecLabel(panel, "", gap + 2, h - gap - 14, w - 2 * gap - 4);
++    lv_obj_set_style_text_color(wuiApp.keys, lv_color_hex(0xffa0a0a0), LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    wuiApp.timer = lv_timer_create(wuiTick, 5, NULL);
++    lv_timer_pause(wuiApp.timer);
++}
++
++void TFTView_320x240::ui_event_wui(lv_event_t *e)
++{
++    if (!wuiApp.panel)
++        THIS->createWui();
++    if (wuiApp.password.empty()) {
++#ifdef ESP_PLATFORM
++        uint32_t r = esp_random();
++#else
++        std::random_device rd;
++        uint32_t r = rd();
++#endif
++        char text[16];
++        lv_snprintf(text, sizeof(text), "%08u", (unsigned)(r % 100000000u));
++        wuiApp.password = text;
++        lv_snprintf(text, sizeof(text), "WSHTF-%04X", (unsigned)(THIS->getMyNodeNum() & 0xffff));
++        wuiApp.apSsid = text;
++    }
++    wuiApp.qrText.clear();
++    wuiApp.error.clear();
++    lv_obj_set_hidden(wuiApp.qr, true);
++    lv_obj_set_hidden(wuiApp.panel, false);
++    lv_obj_move_foreground(wuiApp.panel);
++    wuiApp.shared = wui::wifiShared();
++    wuiApp.stage = eWuiAsk; // secure or without passwords
++    wuiSetText(wuiApp.act, wuiApp.shared ? "" : wuiLastRestart());
++    wuiRefresh();
++    lv_timer_resume(wuiApp.timer);
++}
++
+ // "SD -> USB": the SD card as a USB stick on the computer the USB-C port is plugged into, like the
+ // Launcher's SD -> USB mode. The card is unmounted first, so nothing on the T-Deck uses it while the
+ // computer has it, and mounted again when it ends: with Esc (Q) or X, or when the computer ejects it.
+@@ -27353,6 +27794,7 @@ void TFTView_320x240::init_screens(void)
+     static lv_image_dsc_t btKeyboardIcon;
+     createAppTile(shapeIcon(btKeyboardIcon, btKeyboardIconShape), _("BT keyboard"), btKeyboardOpen);
+     beginAppFolder(&fileTransferFolder, shapeIcon(fileTransferIcon, fileTransferIconShape), _("File transfer"));
++    createWuiButton();
+     createUsbSdTile();
+     createUsbCopyButton();
+     beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
+diff --git a/source/storage/FatFsStorage.cpp b/source/storage/FatFsStorage.cpp
+index 99514859e6efcabc54bdec4daae425e32542e300..33238cbf4aac48effde7d62ce5556624841e6450 100644
+--- a/source/storage/FatFsStorage.cpp
++++ b/source/storage/FatFsStorage.cpp
+@@ -258,6 +258,23 @@ bool FatFsStorage::list(const char *dir, const std::function<void(const char *na
+     return true;
+ }
+ 
++bool FatFsStorage::listSized(const char *dir, const std::function<void(const char *name, bool isDir, uint64_t size)> &cb)
++{
++    ISpiLock::Guard guard;
++    if (!mounted)
++        return false;
++    FF_DIR d;
++    if (f_opendir(&d, fatPath(dir).c_str()) != FR_OK)
++        return false;
++    FILINFO fno;
++    while (f_readdir(&d, &fno) == FR_OK && fno.fname[0]) {
++        bool isDir = (fno.fattrib & AM_DIR) != 0;
++        cb(fno.fname, isDir, isDir ? 0 : (uint64_t)fno.fsize);
++    }
++    f_closedir(&d);
++    return true;
++}
++
+ fs::FS *FatFsStorage::arduinoFS(void)
+ {
+     return mounted ? bus->arduinoFS() : nullptr;
+diff --git a/source/storage/PosixStorage.cpp b/source/storage/PosixStorage.cpp
+index a3d7e1b06959d9b366aeef2f685a2681ee85ee39..53a956e5cb1ac52ee813a3449fe27ff954d73d23 100644
+--- a/source/storage/PosixStorage.cpp
++++ b/source/storage/PosixStorage.cpp
+@@ -137,4 +137,22 @@ bool PosixStorage::list(const char *dir, const std::function<void(const char *na
+     return true;
+ }
+ 
++bool PosixStorage::listSized(const char *dir, const std::function<void(const char *name, bool isDir, uint64_t size)> &cb)
++{
++    std::string base = full(dir);
++    DIR *d = opendir(base.c_str());
++    if (!d)
++        return false;
++    while (struct dirent *entry = readdir(d)) {
++        if (entry->d_name[0] == '.' && (entry->d_name[1] == '\0' || (entry->d_name[1] == '.' && entry->d_name[2] == '\0')))
++            continue;
++        struct stat st;
++        bool ok = stat((base + "/" + entry->d_name).c_str(), &st) == 0;
++        bool isDir = ok && S_ISDIR(st.st_mode);
++        cb(entry->d_name, isDir, ok && !isDir ? (uint64_t)st.st_size : 0);
++    }
++    closedir(d);
++    return true;
++}
++
+ #endif

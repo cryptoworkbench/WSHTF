@@ -1,0 +1,80 @@
+# device-ui patches
+
+Applied in order by `bin/apply-lib-patches.py` to device-ui (pinned in `platformio.ini`, now 71ec6f5).
+
+**Reorganized on 2026-12-17** while moving to upstream firmware 2.8.4 (develop 85b7877) and device-ui 71ec6f5:
+the 136 patches that had grown one change at a time (each fix-up its own patch, 0001-0137, no 0054) are now
+51 patches, one per feature. Each holds the final code of its feature: every line of the old series' end result
+went to the feature of the patch that last wrote it, so later fix-ups are folded into their feature and
+code that was later removed is gone. Together they give exactly the same device-ui sources as the old
+136 patches rebased onto 71ec6f5 (checked byte for byte with GNU patch).
+
+Two old patches were pure upkeep and are folded into the features they touched: 0063 storage-api (its
+lock-screen part is in screen-lock, `sdStorage()` in loved-ones) and 0105 app-state-in-psram (only its
+Packet.h / qrencode parts are left in app-state-in-psram). 0065 was split into stopwatch and shamir.
+
+A patch may use something a later patch defines (for example an app that a later patch puts in a
+folder), so only the whole series is guaranteed to build, not every prefix of it.
+
+Upstream device-ui 35f4e6d replaced LVGL's deprecated flag calls (`lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN)`
+-> `lv_obj_set_hidden(o, true)` and so on). The old patches were moved onto that with
+`tools/ui-patches/flags.py`, which also converted our own code in those files the same way.
+
+New changes: add a new patch after the last one (0052, ...). To fold patches into features again, apply
+the series as commits named `NNNN-name` in a device-ui git clone and run
+`tools/ui-patches/regroup.py REPO BASE TIP GROUPS.py OUTDIR` with a groups file like
+`tools/ui-patches/groups-2026-12-17.py`.
+
+## New patch <- old patches
+
+- `0001-shtf-layout.patch` <- 0001 shtf-layout, 0012 control-row-side-setting, 0013 wshtf-title, 0038 home-no-frame
+- `0002-themes.patch` <- 0002 custom-theme-colors, 0005 saved-themes, 0006 military-theme
+- `0003-loved-ones.patch` <- 0003 loved-ones, 0007 loved-ones-touch-and-icon, 0074 loved-ones-zoom, 0075 loved-ones-fullscreen
+- `0004-boot-screen.patch` <- 0004 cross-logo, 0010 rounded-cross, 0041 bigger-boot-cross, 0062 logo-choice, 0076 boot-subtitle-setting, 0109 logo-files, 0111 boot-sound-setting
+- `0005-screen-lock.patch` <- 0008 screen-lock-fixes, 0009 pin-keypad-and-messages-lock, 0011 text-password-lock, 0017 swipe-pattern-lock, 0056 confirm-new-lock, 0129 lock-screen-clock-and-lock-key
+- `0006-calculator.patch` <- 0014 calculator
+- `0007-currency.patch` <- 0015 currency-conversion, 0035 currency-fractions
+- `0008-keys-and-focus.patch` <- 0016 tdeck-shift-microphone-zero, 0057 ws-focus-keys, 0064 sim-x11-keyboard, 0094 keyboard-ok-goes-away, 0097 keyboard-light-in-text-fields, 0126 trackball-enter-once
+- `0009-screen-timeouts.patch` <- 0018 screen-timeout-switch, 0066 screen-timeout-knobs, 0091 device-timeout, 0092 device-timeout-labels
+- `0010-units.patch` <- 0019 unit-conversion, 0021 unit-pair-names, 0029 kj-kwh
+- `0011-timer.patch` <- 0020 timer
+- `0012-mod-exp.patch` <- 0022 modular-exponentiation
+- `0013-date-time-clock.patch` <- 0023 date-and-time, 0025 clock-set-back, 0055 clock-in-ui
+- `0014-alarms.patch` <- 0024 alarms
+- `0015-app-tiles-and-folders.patch` <- 0026 app-tiles, 0039 apps-tab, 0043 app-folders, 0103 folder-keys-mouse-wheel, 0104 app-tile-name-in-view, 0106 folder-drag-scroll, 0131 utilities-folder, 0136 calculators-folder, 0137 time-folder
+- `0016-gps-logger.patch` <- 0027 gps-logger, 0049 gps-point-timestamp, 0050 gps-note-above-list, 0127 gps-tracks-gpx
+- `0017-chess.patch` <- 0028 chess
+- `0018-tictactoe.patch` <- 0030 tictactoe
+- `0019-minesweeper.patch` <- 0031 minesweeper
+- `0020-snake.patch` <- 0032 snake
+- `0021-connect4.patch` <- 0033 connect4
+- `0022-ecdh.patch` <- 0034 ecdh, 0036 ecdh-generators
+- `0023-dh.patch` <- 0037 dh, 0040 dh-icon
+- `0024-rsa.patch` <- 0042 rsa, 0045 rsa-key-pairs, 0067 rsa-prime-reels
+- `0025-mod-inverse.patch` <- 0044 mod-inverse
+- `0026-sudoku.patch` <- 0046 sudoku
+- `0027-map.patch` <- 0047 map-pin-fixed-position, 0048 fixed-position-on-off, 0068 jpeg-map-tiles, 0069 map-url-wifi-only, 0070 map-letter-keys, 0071 map-buttons-clear-blue, 0072 map-m-key-map-list, 0073 map-foreground-layer, 0077 map-transparent-colour, 0078 map-colour-picker, 0079 map-three-transparent-colours, 0080 map-colour-suggestions, 0081 map-eight-transparent-colours, 0082 map-colour-list-keeps-transparent, 0083 map-colour-list-two-columns, 0084 map-halo-colour-table-fit, 0085 map-colour-list-live-right-column, 0086 map-halo-colours-editor, 0087 map-halo-colour-field, 0088 map-halo-note-without-cards, 0095 map-foreground-opaque, 0096 map-picker-slow-keys-awake
+- `0028-phone.patch` <- 0051 bluetooth-beside-mui, 0052 bluetooth-pin-while-connected, 0053 phone-messages-in-mui, 0058 phone-time-sync, 0061 phone-location-sync
+- `0029-trex.patch` <- 0059 trex, 0060 trex-levels
+- `0030-stopwatch.patch` <- 0065 stopwatch-and-shamir (its stopwatch part)
+- `0031-shamir.patch` <- 0065 stopwatch-and-shamir (its Shamir part)
+- `0032-key-copier.patch` <- 0089 key-copier, 0090 key-copier-wasd-hjkl
+- `0033-bip39.patch` <- 0093 bip39
+- `0034-notes-vim.patch` <- 0098 notes-vim
+- `0035-usb.patch` <- 0099 usb-copy, 0117 sd-to-usb, 0118 usb-copy-in-file-transfer, 0123 file-transfer-icons
+- `0036-photos.patch` <- 0100 photos-app-data, 0107 photos-icon
+- `0037-qr-code.patch` <- 0101 qr-code
+- `0038-game-modes-solitaire-halma.patch` <- 0102 games-1p-2p-solitaire-halma
+- `0039-app-state-in-psram.patch` <- 0105 app-state-in-psram
+- `0040-wui.patch` <- 0108 wui, 0110 wui-open-mode, 0120 wui-firmware-update-crc-log, 0121 wui-update-no-old-names, 0122 wui-devices-logo-old-rename
+- `0041-piano.patch` <- 0112 piano
+- `0042-blocks.patch` <- 0113 blocks
+- `0043-bluetooth-files.patch` <- 0114 bluetooth-files, 0115 bluetooth-files-no-code
+- `0044-firmware-data-folder.patch` <- 0116 firmware-data-folder
+- `0045-warships.patch` <- 0119 warships
+- `0046-checkers.patch` <- 0124 checkers, 0125 checkers-enter-to-capturer
+- `0047-tangram.patch` <- 0128 tangram
+- `0048-bluetooth-keyboard.patch` <- 0130 tdeck-bluetooth-keyboard
+- `0049-trig.patch` <- 0132 trig
+- `0050-compass.patch` <- 0133 compass
+- `0051-map-direction.patch` <- 0134 map-direction, 0135 map-direction-compass

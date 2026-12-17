@@ -1,0 +1,97 @@
+diff --git a/include/util/Packet.h b/include/util/Packet.h
+index 5ddff3f8eccafc0b39b0f81fb1b24173ea90799b..2e2e13ea889f9f078a23469a4b3bfdbf34ec6f1f 100644
+--- a/include/util/Packet.h
++++ b/include/util/Packet.h
+@@ -1,6 +1,36 @@
+ #pragma once
+ 
++#include <cstdlib>
+ #include <memory>
++#include <new>
++#ifdef ESP_PLATFORM
++#include <esp_heap_caps.h>
++#endif
++
++/**
++ * A packet's data lives in PSRAM where there is PSRAM: the packets the phone API sends while the UI is busy
++ * (all the config at startup) pile up in the queue, and in internal RAM they'd use it up
++ */
++struct PacketDataDeleter {
++    template <typename T> void operator()(T *p) const
++    {
++        p->~T();
++        free(p);
++    }
++};
++
++template <typename T, typename... Args> T *newPacketData(Args &&...args)
++{
++    void *mem = nullptr;
++#ifdef ESP_PLATFORM
++    mem = heap_caps_malloc(sizeof(T), MALLOC_CAP_SPIRAM);
++#endif
++    if (!mem)
++        mem = malloc(sizeof(T));
++    if (!mem)
++        abort();
++    return new (mem) T(std::forward<Args>(args)...);
++}
+ 
+ /**
+  * Polymorphic packets that can be moved into and out of packet queues.
+@@ -38,7 +68,8 @@ class Packet
+ template <typename PacketType> class DataPacket : public Packet
+ {
+   public:
+-    template <typename... Args> DataPacket(int id, Args &&...args) : Packet(id), data(new PacketType(std::forward<Args>(args)...))
++    template <typename... Args>
++    DataPacket(int id, Args &&...args) : Packet(id), data(newPacketData<PacketType>(std::forward<Args>(args)...))
+     {
+     }
+ 
+@@ -58,5 +89,5 @@ template <typename PacketType> class DataPacket : public Packet
+     DataPacket &operator=(DataPacket &&) = default;
+ 
+   private:
+-    std::unique_ptr<PacketType> data;
++    std::unique_ptr<PacketType, PacketDataDeleter> data;
+ };
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+index a8177fdc77f5f9408efa92f69276ac04ea5d7888..066e9354b3c0dd5d963b886748ae54d4038a088e 100644
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -53,6 +53,9 @@
+ #include <list>
+ #include <locale>
+ #include <array>
++#include <new>
++#ifdef ESP_PLATFORM
++#include <esp_heap_caps.h>
+ #include <climits>
+ #include <map>
+ #include <random>
+@@ -13674,6 +13677,9 @@ static void createHalmaButton(void)
+     });
+ }
+ 
++#undef sol
++#undef hm
++
+ // "Sudoku": fill the 9 x 9 grid so that every row, column and 3 x 3 box holds 1 to 9 once; a new puzzle
+ // is made at random, with a single solution, and fewer numbers given the harder the level
+ 
+diff --git a/source/qrencode/config.h b/source/qrencode/config.h
+index 5760e023191d09216af3f91e659d3906c6ff8dd7..870b7fe6bd210b83048d3d9857ce96c96b947500 100644
+--- a/source/qrencode/config.h
++++ b/source/qrencode/config.h
+@@ -6,3 +6,10 @@
+ #define VERSION "4.1.1"
+ #define HAVE_STRDUP 1
+ #define STATIC_IN_RELEASE static
++/* the Reed-Solomon tables (1.4 KB) in PSRAM where there is PSRAM, so they don't take internal RAM */
++#ifdef ESP_PLATFORM
++#include <esp_heap_caps.h>
++#define QR_TABLES_ALLOC(size) (heap_caps_malloc(size, MALLOC_CAP_SPIRAM) ? : malloc(size))
++#else
++#define QR_TABLES_ALLOC(size) malloc(size)
++#endif

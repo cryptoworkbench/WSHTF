@@ -1,0 +1,798 @@
+diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
+index 444c26f28ec14d66230e63f3bc645a9ec3e648d3..25a38aa6028f95e5ffd2c9d0de7809ef4f4ef98e 100644
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -56,6 +56,8 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     void task_handler(void) override;
+     // the SD card (or the sim's folder) for the apps, nullptr while there's none
+     static IStorage *sdStorage(void);
++    // the keys (and the simulator's mouse wheel) go to the panel's widgets rather than the buttons on the right
++    static void focusPanelGroup(void);
+     static void storeScreenTimeout(uint32_t timeout);
+     // Alt+C (Ctrl+L in the simulator) locks the screen from anywhere; true when the key was it
+     static bool lockKey(lv_indev_t *indev, uint32_t key);
+@@ -547,6 +549,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     void createAlarmButton(void);
+     void createAlarm(void);
+     static void ui_event_alarm(lv_event_t *e);
++    void createHomeTabs(void);
+     void createModExpButton(void);
+     void createModExp(void);
+     static void ui_event_mod_exp(lv_event_t *e);
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+index 3e0d47a2f20c5cadfa5e5fee0f3d7fd6882400cf..c15a39f45d2a7e46c7cdf8b0d207bb3b78a75383 100644
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -175,6 +175,18 @@ struct KeypadHook {
+ };
+ static std::map<lv_indev_t *, KeypadHook> keypadHooks;
+ 
++// the grids of app tiles (the apps, and each folder's)
++static std::vector<lv_obj_t *> appGrids;
++
++// the last tile of an app grid: the keys and the trackball stop there instead of going on to what's hidden
++static bool lastAppTile(lv_obj_t *obj)
++{
++    lv_obj_t *cell = obj ? lv_obj_get_parent(obj) : nullptr;
++    lv_obj_t *grid = cell ? lv_obj_get_parent(cell) : nullptr;
++    return grid && std::find(appGrids.begin(), appGrids.end(), grid) != appGrids.end() &&
++           lv_obj_get_index(cell) == (int32_t)lv_obj_get_child_count(grid) - 1;
++}
++
+ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+ {
+         TFTView_320x240::lovedOnesKey(indev, key) ||
+@@ -191,6 +203,8 @@ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+         return !lv_obj_has_class(obj, &lv_slider_class) ? key : key == 'a' || key == 'A' ? LV_KEY_LEFT : LV_KEY_RIGHT;
+     if (lv_group_get_editing(group))
+         return up ? LV_KEY_LEFT : LV_KEY_RIGHT;
++    if (!up && lastAppTile(obj))
++        return 0;
+     return up ? LV_KEY_PREV : LV_KEY_NEXT;
+ }
+ 
+@@ -212,6 +226,11 @@ static void keypadRead(lv_indev_t *indev, lv_indev_data_t *data)
+     }
+ }
+ 
++    if (data->enc_diff > 0) {
++        lv_group_t *group = lv_indev_get_group(indev);
++        if (group && !lv_group_get_editing(group) && lastAppTile(lv_group_get_focused(group)))
++            data->enc_diff = 0;
++    }
+     // the key held down, kept on every read (also when the focus isn't on a board), so a key counts once when
+     // it goes down: the driver reports the press on every read while it's held (every 33 ms), and each of
+     // those as an Enter would pick a piece and let go of it again
+@@ -2382,6 +2401,11 @@ void TFTView_320x240::ui_event_color_editor(lv_event_t *e)
+ extern "C" unsigned lodepng_decode32(unsigned char **out, unsigned *w, unsigned *h, const unsigned char *in, size_t insize);
+ using SdFileT = std::unique_ptr<IFile>;
+ 
++void TFTView_320x240::focusPanelGroup(void)
++{
++    THIS->setInputGroup(THIS->defaultPanelGroup, false);
++}
++
+ IStorage *TFTView_320x240::sdStorage(void)
+ {
+     return THIS->cardDetected ? THIS->storage : nullptr;
+@@ -2463,6 +2487,260 @@ static std::vector<std::string> listLovedOnes(void)
+     return files;
+ }
+ 
++// in a fixed order, with icons drawn at appIconSize from their 36x36 design
++constexpr int appIconSize = 44;
++constexpr int appTileSize = 60;
++constexpr float iconScale = 36.0f / appIconSize;
++
++// the home panel's two tabs, chosen with a tab bar at its top: the apps (the app tiles, in a container
++// beside the home container) and the home rows; the first tile, and which tab is shown
++static lv_obj_t *appsContainer = nullptr;
++static lv_obj_t *firstAppTile = nullptr;
++static lv_obj_t *homeTab[2] = {}; // the tab bar's buttons: apps, home
++static bool appsTabShown = true;
++constexpr int32_t homeTabBarH = 30;
++
++// a folder of app tiles: its tile among the apps, and the panel it opens with its own grid of tiles
++struct AppFolder {
++    lv_obj_t *tile, *panel, *grid;
++};
++static AppFolder *appFolderTarget = nullptr; // the folder new tiles go into, or none: the apps
++
++static void closeAppFolder(AppFolder *folder);
++
++/**
++ * @brief iOS style app tile at the end of the home tab (or in the folder being filled): the icon on a
++ *        rounded tile with the control row's button color (so it follows the theme) and the name in
++ *        small below it, which is returned in label if given
++ */
++static lv_obj_t *createAppTile(const lv_image_dsc_t *icon, const char *name, lv_event_cb_t cb, lv_obj_t **label = nullptr)
++{
++    static lv_obj_t *grid = nullptr;
++    if (!grid) {
++        // scrolls like the home container, with its look
++        appsContainer = lv_obj_create(objects.home_panel);
++        lv_obj_set_pos(appsContainer, 0, 0);
++        lv_obj_set_size(appsContainer, LV_PCT(98), LV_PCT(100));
++        lv_obj_set_click_focusable(appsContainer, false);
++        lv_obj_set_scroll_elastic(appsContainer, false);
++        lv_obj_set_scroll_momentum(appsContainer, false);
++        lv_obj_set_scroll_dir(appsContainer, LV_DIR_VER);
++        lv_obj_set_scrollbar_mode(appsContainer, LV_SCROLLBAR_MODE_OFF);
++        add_style_home_container_style(appsContainer);
++        lv_obj_set_style_pad_top(appsContainer, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_hidden(appsContainer, true);
++        grid = lv_obj_create(appsContainer);
++        lv_obj_remove_style_all(grid);
++        lv_obj_set_size(grid, LV_PCT(100), LV_SIZE_CONTENT);
++        lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
++        lv_obj_set_style_pad_top(grid, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_row(grid, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_clickable(grid, false);
++        lv_obj_set_scrollable(grid, false);
++        appGrids.push_back(grid);
++    }
++    lv_obj_t *cell = lv_obj_create(appFolderTarget ? appFolderTarget->grid : grid);
++    lv_obj_remove_style_all(cell);
++    lv_obj_set_size(cell, LV_PCT(33), LV_SIZE_CONTENT);
++    lv_obj_set_flex_flow(cell, LV_FLEX_FLOW_COLUMN);
++    lv_obj_set_flex_align(cell, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++    lv_obj_set_style_pad_row(cell, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_clickable(cell, false);
++    lv_obj_set_scrollable(cell, false);
++
++    lv_obj_t *btn = lv_btn_create(cell);
++    if (!firstAppTile)
++        firstAppTile = btn;
++    lv_obj_set_size(btn, appTileSize, appTileSize);
++    lv_obj_set_scrollable(btn, false);
++    add_style_main_button_style(btn);
++    lv_obj_set_style_border_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 14, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_image_src(btn, icon, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(btn, LV_OPA_70, LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    // a click (also with the mouse or a finger) brings the keys into the panel first, so they work in
++    // what the tile opens rather than in the buttons on the right
++    lv_obj_add_event_cb(btn, [](lv_event_t *e) { TFTView_320x240::focusPanelGroup(); }, LV_EVENT_CLICKED, NULL);
++    // a tile that gets the focus is scrolled into view with its name below it, not just the icon
++    lv_obj_set_scroll_on_focus(btn, false);
++    lv_obj_add_event_cb(
++        btn, [](lv_event_t *e) { lv_obj_scroll_to_view_recursive(lv_obj_get_parent(lv_event_get_target_obj(e)), LV_ANIM_ON); },
++        LV_EVENT_FOCUSED, NULL);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    if (appFolderTarget) {
++        // Esc on a tile in a folder closes the folder
++        lv_obj_add_event_cb(
++            btn,
++            [](lv_event_t *e) {
++                if (lv_event_get_key(e) == LV_KEY_ESC)
++                    closeAppFolder((AppFolder *)lv_event_get_user_data(e));
++            },
++            LV_EVENT_KEY, appFolderTarget);
++    }
++
++    lv_obj_t *text = lv_label_create(cell);
++    lv_obj_set_width(text, LV_PCT(100));
++    lv_label_set_long_mode(text, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(text, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_align(text, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(text, name);
++    lv_obj_set_scrollable(text, false);
++    if (label)
++        *label = text;
++    return btn;
++}
++
++static void openAppFolder(AppFolder *folder)
++{
++    TFTView_320x240::focusPanelGroup();
++    lv_obj_set_hidden(folder->panel, false);
++    lv_obj_move_foreground(folder->panel);
++    lv_obj_scroll_to_y(folder->grid, 0, LV_ANIM_OFF);
++    lv_group_focus_obj(lv_obj_get_child(lv_obj_get_child(folder->grid, 0), 0)); // the first tile
++}
++
++static void closeAppFolder(AppFolder *folder)
++{
++    lv_obj_set_hidden(folder->panel, true);
++    lv_group_focus_obj(folder->tile);
++}
++
++/**
++ * @brief starts a folder: its tile among the apps, and its panel over the whole home panel (like an
++ *        app's) with its name, a close button and a grid of tiles that scrolls; the tiles created from
++ *        now on go into it, until endAppFolder
++ */
++static void beginAppFolder(AppFolder *folder, const lv_image_dsc_t *icon, const char *name)
++{
++    appFolderTarget = nullptr;
++    // the folder kept with its tile
++    folder->tile = createAppTile(icon, name, [](lv_event_t *e) {
++        openAppFolder((AppFolder *)lv_obj_get_user_data(lv_event_get_target_obj(e)));
++    });
++    lv_obj_set_user_data(folder->tile, folder);
++
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++    lv_obj_t *panel = folder->panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_hidden(panel, true);
++
++    constexpr int32_t gap = 6, rowH = 30;
++    lv_obj_t *title = lv_label_create(panel);
++    lv_label_set_text(title, name);
++    lv_obj_set_style_text_font(title, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(title, gap + 4, gap + 6);
++    lv_obj_t *close = lv_btn_create(panel);
++    lv_obj_set_pos(close, w - gap - 40, gap);
++    lv_obj_set_size(close, 40, rowH);
++    lv_obj_set_style_bg_color(close, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(close, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(close, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(close, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(close, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(close, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *closeLabel = lv_label_create(close);
++    lv_label_set_text(closeLabel, "X");
++    lv_obj_center(closeLabel);
++    lv_obj_add_event_cb(close, [](lv_event_t *e) { closeAppFolder((AppFolder *)lv_event_get_user_data(e)); },
++                        LV_EVENT_CLICKED, folder);
++    lv_obj_add_event_cb(
++        close,
++        [](lv_event_t *e) {
++            if (lv_event_get_key(e) == LV_KEY_ESC)
++                closeAppFolder((AppFolder *)lv_event_get_user_data(e));
++        },
++        LV_EVENT_KEY, folder);
++
++    lv_obj_t *grid = folder->grid = lv_obj_create(panel);
++    lv_obj_remove_style_all(grid);
++    lv_obj_set_pos(grid, gap, gap + rowH + 4);
++    lv_obj_set_size(grid, w - 2 * gap, h - gap - rowH - 4);
++    lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
++    lv_obj_set_style_pad_top(grid, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_row(grid, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scroll_dir(grid, LV_DIR_VER);
++    lv_obj_set_scrollbar_mode(grid, LV_SCROLLBAR_MODE_OFF);
++    // clickable (but not focusable), like the apps' container, so a finger or the mouse drags the tiles
++    // from anywhere in the grid, also from the names and the gaps between the tiles, not just from an icon
++    lv_obj_set_click_focusable(grid, false);
++    lv_obj_set_scroll_elastic(grid, false);
++    lv_obj_set_scroll_momentum(grid, false);
++    appGrids.push_back(grid);
++    appFolderTarget = folder;
++}
++
++static void endAppFolder(void)
++{
++    appFolderTarget = nullptr;
++}
++
++// an RGB565A8 icon in white, drawn once from a shape in the 36 x 36 design with 4x4 supersampling
++static const lv_image_dsc_t *shapeIcon(lv_image_dsc_t &dsc, bool (*shape)(float, float))
++{
++    constexpr int size = appIconSize;
++    if (dsc.data)
++        return &dsc;
++    uint8_t *data = (uint8_t *)lv_malloc(size * size * 3);
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0;
++            for (int sy = 0; sy < 4; sy++)
++                for (int sx = 0; sx < 4; sx++)
++                    inside += shape((x + (sx + 0.5f) / 4) * iconScale, (y + (sy + 0.5f) / 4) * iconScale);
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = inside * 255 / 16;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = size;
++    dsc.header.h = size;
++    dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
++    dsc.data = data;
++    return &dsc;
++}
++
++// the games folder's icon: a game controller, its cross on the left and two buttons on the right
++static bool gamesIconShape(float x, float y)
++{
++    // the body, a capsule with corners of radius 7
++    if (x < 3 || x >= 33 || y < 11 || y >= 26)
++        return false;
++    float cx = std::min(std::max(x, 10.5f), 25.5f), cy = std::min(std::max(y, 18.5f), 18.5f);
++    if ((x - cx) * (x - cx) + (y - cy) * (y - cy) > 7.5f * 7.5f)
++        return false;
++    bool pad = (std::fabs(x - 10.5f) < 1.3f && std::fabs(y - 18.5f) < 4.2f) || (std::fabs(y - 18.5f) < 1.3f && std::fabs(x - 10.5f) < 4.2f);
++    bool buttons = std::hypot(x - 23.5f, y - 20.5f) < 1.9f || std::hypot(x - 27.5f, y - 16.5f) < 1.9f;
++    return !pad && !buttons;
++}
++
++// the crypto folder's icon: a key
++static bool cryptoIconShape(float x, float y)
++{
++    float r = std::hypot(x - 11, y - 18);
++    if (r < 7.5f)
++        return r > 3.2f; // the bow, with its hole
++    if (x >= 17 && x < 33 && y >= 16.2f && y < 19.8f)
++        return true; // the shaft
++    return y >= 19.8f && y < 25 && ((x >= 24 && x < 26.8f) || (x >= 29.5f && x < 32.3f)); // the bit
++}
++
+ 
+ static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b)
+ {
+@@ -3205,11 +3483,16 @@ void TFTView_320x240::ui_event_loved_ones(lv_event_t *e)
+     }
+ }
+ 
++// RGB565A8 calculator icon (body with display and 3x3 keys cut out), white like the heart icon
+ static const lv_image_dsc_t *calculatorIcon(void)
+ {
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
+     auto inRect = [](float px, float py, float x0, float y0, float x1, float y1) {
+         return px >= x0 && px < x1 && py >= y0 && py < y1;
+     };
+@@ -3220,6 +3503,7 @@ static const lv_image_dsc_t *calculatorIcon(void)
+             int inside = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     // body with corners of radius 3
+                     float cx = std::min(std::max(px, 11.0f), 25.0f), cy = std::min(std::max(py, 6.0f), 30.0f);
+                     bool body = inRect(px, py, 8, 3, 28, 33) && (px - cx) * (px - cx) + (py - cy) * (py - cy) <= 9;
+@@ -3239,6 +3523,7 @@ static const lv_image_dsc_t *calculatorIcon(void)
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -3381,6 +3666,7 @@ static void calculatorKey(char key)
+ 
+ void TFTView_320x240::createCalculatorButton(void)
+ {
++    calculator.button = createAppTile(calculatorIcon(), _("Calculator"), ui_event_calculator);
+ }
+ 
+ /**
+@@ -3505,11 +3791,16 @@ static void hideKeyboardOnReady(lv_obj_t *kb, void (*hide)(void))
+         LV_EVENT_READY, (void *)hide);
+ }
+ 
++// RGB565A8 currency conversion icon (an arrow to the right above an arrow to the left), white like the heart icon
+ static const lv_image_dsc_t *currencyIcon(void)
+ {
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
+     auto inRect = [](float px, float py, float x0, float y0, float x1, float y1) {
+         return px >= x0 && px < x1 && py >= y0 && py < y1;
+     };
+@@ -3520,6 +3811,7 @@ static const lv_image_dsc_t *currencyIcon(void)
+             int inside = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     // shafts and triangular heads with the tips at x 32 (top) and x 4 (bottom)
+                     bool right = inRect(px, py, 5, 9, 23, 14) ||
+                                  (px >= 22 && px < 32 && std::fabs(py - 11.5f) <= 7.0f * (32 - px) / 10);
+@@ -3537,6 +3829,7 @@ static const lv_image_dsc_t *currencyIcon(void)
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -4108,6 +4401,7 @@ static void currencyFieldEvent(lv_event_t *e)
+ 
+ void TFTView_320x240::createCurrencyButton(void)
+ {
++    currency.button = createAppTile(currencyIcon(), _("Currency"), ui_event_currency);
+ }
+ 
+ /**
+@@ -4210,11 +4504,16 @@ void TFTView_320x240::ui_event_currency(lv_event_t *e)
+     showCurrencyList(0);
+ }
+ 
++// RGB565A8 unit conversion icon (a ruler with ticks cut into its top edge), white like the heart icon
+ static const lv_image_dsc_t *unitsIcon(void)
+ {
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
+     uint16_t *rgb = (uint16_t *)data;
+     uint8_t *alpha = data + size * size * 2;
+     for (int y = 0; y < size; y++) {
+@@ -4222,6 +4521,7 @@ static const lv_image_dsc_t *unitsIcon(void)
+             int inside = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     // body with corners of radius 2, ticks every 4 px, every other one longer
+                     float cx = std::min(std::max(px, 5.0f), 31.0f), cy = std::min(std::max(py, 13.0f), 24.0f);
+                     bool body = px >= 3 && px < 33 && py >= 11 && py < 26 && (px - cx) * (px - cx) + (py - cy) * (py - cy) <= 4;
+@@ -4242,6 +4542,7 @@ static const lv_image_dsc_t *unitsIcon(void)
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -4436,6 +4737,7 @@ static void unitsFieldEvent(lv_event_t *e)
+ 
+ void TFTView_320x240::createUnitButton(void)
+ {
++    units.button = createAppTile(unitsIcon(), _("Units"), ui_event_units);
+ }
+ 
+ /**
+@@ -4583,11 +4885,16 @@ void TFTView_320x240::ui_event_units(lv_event_t *e)
+     }
+ }
+ 
++// RGB565A8 timer icon (a stopwatch: ring, hand and crown), white like the heart icon
+ static const lv_image_dsc_t *timerIcon(void)
+ {
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
+     uint16_t *rgb = (uint16_t *)data;
+     uint8_t *alpha = data + size * size * 2;
+     for (int y = 0; y < size; y++) {
+@@ -4595,6 +4902,7 @@ static const lv_image_dsc_t *timerIcon(void)
+             int inside = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     float d2 = (px - 18) * (px - 18) + (py - 20) * (py - 20);
+                     bool ring = d2 >= 10 * 10 && d2 <= 13 * 13;
+                     bool hand = px >= 17 && px < 19 && py >= 12 && py < 21;
+@@ -4612,6 +4920,7 @@ static const lv_image_dsc_t *timerIcon(void)
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -4645,6 +4954,7 @@ static void updateCountdownLabel(void)
+ {
+     char buf[32];
+     if (countdown.left)
++        lv_snprintf(buf, sizeof(buf), "%s\n%02u:%02u%s", _("Timer"), (unsigned)(countdown.left / 60),
+                     (unsigned)(countdown.left % 60), countdown.running ? "" : _(" (paused)"));
+     else
+         lv_snprintf(buf, sizeof(buf), "%s", _("Timer"));
+@@ -4785,6 +5095,7 @@ static void countdownKnobEvent(lv_event_t *e)
+ 
+ void TFTView_320x240::createTimerButton(void)
+ {
++    countdown.button = createAppTile(timerIcon(), _("Timer"), ui_event_timer, &countdown.label);
+ }
+ 
+ /**
+@@ -4908,11 +5219,17 @@ void TFTView_320x240::ui_event_timer(lv_event_t *e)
+     }
+ }
+ 
++// RGB565A8 modular exponentiation icon: a yellow "x" with a small "n" raised over a blue ≡ (in its own
++// colors, not recolored by the theme)
+ static const lv_image_dsc_t *modExpIcon(void)
+ {
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
+     // distance from point p to the segment a-b
+     auto segment = [](float px, float py, float ax, float ay, float bx, float by) {
+         float dx = bx - ax, dy = by - ay;
+@@ -4924,15 +5241,24 @@ static const lv_image_dsc_t *modExpIcon(void)
+     uint8_t *alpha = data + size * size * 2;
+     for (int y = 0; y < size; y++) {
+         for (int x = 0; x < size; x++) {
++            int inside = 0, insideXn = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     // a big x, and a small n top right as the exponent
+                     bool big = segment(px, py, 4, 13, 20, 31) <= 1.8f || segment(px, py, 20, 13, 4, 31) <= 1.8f;
+                     float r = std::sqrt((px - 28) * (px - 28) + (py - 9) * (py - 9));
+                     bool arch = r >= 3 && r <= 5 && py <= 9;
+                     bool legs = (px >= 23 && px < 25 && py >= 5 && py < 16) || (px >= 31 && px < 33 && py >= 9 && py < 16);
++                    // the three bars of a ≡, with round ends, as wide as the icon
++                    bool bar = false;
++                    for (float barY : {10.0f, 18.0f, 26.0f})
++                        bar |= segment(px, py, 6.6f, barY, 29.4f, barY) <= 1.6f;
++                    insideXn += big || arch || legs;
++                    inside += big || arch || legs || bar;
+                 }
+             }
++            rgb[y * size + x] = insideXn ? 0xfea9 : 0x4e1e; // yellow x^n over blue bars
+             alpha[y * size + x] = inside * 255 / 16;
+         }
+     }
+@@ -4941,6 +5267,7 @@ static const lv_image_dsc_t *modExpIcon(void)
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -5048,6 +5375,8 @@ static void modExpFieldEvent(lv_event_t *e)
+ 
+ void TFTView_320x240::createModExpButton(void)
+ {
++    modExp.button = createAppTile(modExpIcon(), _("Mod exp"), ui_event_mod_exp);
++    lv_obj_set_style_bg_image_recolor_opa(modExp.button, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT); // its own colors
+ }
+ 
+ /**
+@@ -5153,11 +5482,16 @@ void TFTView_320x240::ui_event_mod_exp(lv_event_t *e)
+     }
+ }
+ 
++// RGB565A8 alarm icon (an alarm clock: ring, hands, two bells and two legs), white like the heart icon
+ static const lv_image_dsc_t *alarmIcon(void)
+ {
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
+     uint16_t *rgb = (uint16_t *)data;
+     uint8_t *alpha = data + size * size * 2;
+     for (int y = 0; y < size; y++) {
+@@ -5165,6 +5499,7 @@ static const lv_image_dsc_t *alarmIcon(void)
+             int inside = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     float d2 = (px - 18) * (px - 18) + (py - 20) * (py - 20);
+                     bool ring = d2 >= 9.5f * 9.5f && d2 <= 12.5f * 12.5f;
+                     bool hands = (px >= 17 && px < 19 && py >= 13 && py < 21) || (px >= 17 && px < 24 && py >= 19 && py < 21);
+@@ -5184,6 +5519,7 @@ static const lv_image_dsc_t *alarmIcon(void)
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -5323,10 +5659,12 @@ static void updateAlarmLabel(void)
+         }
+         if (next) {
+             size_t len = strlen(buf);
++            len += lv_snprintf(buf + len, sizeof(buf) - len, "\n%02u:%02u", (unsigned)next->hour, (unsigned)next->minute);
+             if (best > 24 * 60) // not within a day: with its day
+                 lv_snprintf(buf + len, sizeof(buf) - len, " %s", _(alarmDayNames[(today + bestDay) % 7]));
+         }
+     } else if (std::any_of(alarms.begin(), alarms.end(), [](const Alarm &a) { return a.on; })) {
++        lv_snprintf(buf, sizeof(buf), "%s", _("Alarm\n(no clock)"));
+     }
+     lv_label_set_text(alarmClock.label, buf);
+ }
+@@ -5671,6 +6009,8 @@ static void deleteAlarm(void)
+ 
+ void TFTView_320x240::createAlarmButton(void)
+ {
++    alarmClock.button = createAppTile(alarmIcon(), _("Alarm"), ui_event_alarm, &alarmClock.label);
++
+     // the alarms ring also when their page was never opened
+     loadAlarms();
+     updateAlarmLabel();
+@@ -5881,6 +6221,57 @@ static uint32_t gameArrow(uint32_t key)
+     lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
+     lv_obj_add_flag(ec.list, LV_OBJ_FLAG_LETTER_KEYS);
+     hideKeyboardOnReady(ec.keyboard, hideEcKeyboard);
++// shows one of the home panel's tabs; an app open over the panel stays with the apps tab
++static void showHomeTab(bool apps)
++{
++    appsTabShown = apps;
++    lv_obj_set_hidden(appsContainer, !apps);
++    lv_obj_set_hidden(objects.home_container, apps);
++    if (!apps) {
++        lv_obj_t *home = objects.home_panel;
++        for (uint32_t i = 0; i < lv_obj_get_child_count(home); i++) {
++            lv_obj_t *child = lv_obj_get_child(home, i);
++            if (child != objects.home_container && child != appsContainer && child != homeTab[0] && child != homeTab[1])
++                lv_obj_set_hidden(child, true);
++        }
++    }
++    for (int i = 0; i < 2; i++)
++        lv_obj_set_style_bg_color(homeTab[i], lv_color_hex(apps == (i == 0) ? 0xff216ad8 : 0xff8a8a8a),
++                                  LV_PART_MAIN | LV_STATE_DEFAULT);
++}
++
++/**
++ * @brief the tab bar at the top of the home panel: "Apps" and "Info", each half of it wide (big
++ *        enough for a finger); the containers of the two tabs move down below it
++ */
++void TFTView_320x240::createHomeTabs(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t w = lv_obj_get_content_width(home), h = lv_obj_get_content_height(home);
++    static const char *names[] = {"Apps", "Info"};
++    for (int i = 0; i < 2; i++) {
++        lv_obj_t *btn = homeTab[i] = lv_btn_create(home);
++        lv_obj_set_pos(btn, i * (w / 2 + 2), 0);
++        lv_obj_set_size(btn, w / 2 - 2, homeTabBarH);
++        lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(btn, 8, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_t *label = lv_label_create(btn);
++        lv_label_set_text(label, _(names[i]));
++        lv_obj_center(label);
++        lv_obj_add_event_cb(
++            btn, [](lv_event_t *e) { showHomeTab(lv_event_get_target_obj(e) == homeTab[0]); }, LV_EVENT_CLICKED, NULL);
++    }
++    for (lv_obj_t *container : {objects.home_container, appsContainer}) {
++        lv_obj_set_y(container, homeTabBarH + 4);
++        lv_obj_set_height(container, h - homeTabBarH - 4);
++    }
++    showHomeTab(true);
++}
++
+     lv_obj_add_flag(dh.close, LV_OBJ_FLAG_LETTER_KEYS); // k goes to the k field
+ 
+     lv_obj_add_flag(dh.list, LV_OBJ_FLAG_LETTER_KEYS);
+@@ -6546,6 +6937,59 @@ static void closeBootText(void)
+ 
+ static void createTimeoutSwitch(void);
+ 
++// the utilities folder and its icon: a wrench from the bottom left to the top right, its open jaw at the top
++static AppFolder utilitiesFolder;
++static bool utilitiesIconShape(float x, float y)
++{
++    constexpr float hx = 24.5f, hy = 11.5f; // the middle of the head
++    float rh = std::hypot(x - hx, y - hy);
++    if (rh < 7.5f) {
++        float along = ((x - hx) - (y - hy)) * 0.7071f; // toward the top right
++        float across = ((x - hx) + (y - hy)) * 0.7071f;
++        return !(along > -1.5f && std::fabs(across) < 2.6f); // the jaw's opening
++    }
++    float re = std::hypot(x - 8.5f, y - 27.5f); // the other end, a ring
++    if (re < 4.3f)
++        return re > 1.8f;
++    return ucSegmentDistance(x, y, 8.5f, 27.5f, hx, hy) < 2.4f; // the handle
++}
++
++// the time folder and its icon: an hourglass, its sand run halfway down
++static AppFolder timeFolder;
++static bool timeIconShape(float x, float y)
++{
++    if (x >= 8 && x < 28 && ((y >= 3 && y < 6.5f) || (y >= 29.5f && y < 33)))
++        return true; // the top and bottom plates
++    if (y < 6.5f || y >= 29.5f)
++        return false;
++    // the glass: two triangles meeting at the waist, as an outline
++    float half = 1.2f + std::fabs(y - 18) * 0.72f; // half the width at this height
++    float d = half - std::fabs(x - 18);
++    if (d < 0)
++        return false;
++    if (d < 2.2f)
++        return true; // the glass's edge
++    return (y < 18 && y > 12) || y > 24; // the sand: what's left at the top, the heap at the bottom
++}
++
++// the calculators folder and its icon: the signs + - x = in a 2 x 2 grid
++static AppFolder calculatorsFolder;
++static bool calculatorsIconShape(float x, float y)
++{
++    constexpr float t = 1.4f, arm = 5.5f; // half a stroke's width, half a sign's size
++    float px = x - 10, py = y - 10; // plus, top left
++    if ((std::fabs(px) < t && std::fabs(py) < arm) || (std::fabs(py) < t && std::fabs(px) < arm))
++        return true;
++    float mx = x - 26, my = y - 10; // minus, top right
++    if (std::fabs(my) < t && std::fabs(mx) < arm)
++        return true;
++    float tx = x - 10, ty = y - 26; // times, bottom left
++    if ((std::fabs(tx - ty) < t * 1.414f || std::fabs(tx + ty) < t * 1.414f) && std::fabs(tx) < arm * 0.8f && std::fabs(ty) < arm * 0.8f)
++        return true;
++    float ex = x - 26, ey = y - 26; // equals, bottom right
++    return std::fabs(ex) < arm && (std::fabs(ey - 2.8f) < t || std::fabs(ey + 2.8f) < t);
++}
++
+ /**
+  * @brief Initialize all screens and apply customizations
+  *
+@@ -6558,12 +7002,33 @@ void TFTView_320x240::init_screens(void)
+     apply_hotfix();
+     apply_custom_layout();
+     createLovedOnesButton();
++    // the calculators in a folder
++    static lv_image_dsc_t calculatorsIcon;
++    beginAppFolder(&calculatorsFolder, shapeIcon(calculatorsIcon, calculatorsIconShape), _("Calculators"));
+     createCalculatorButton();
++    createModExpButton();
++    createModInvButton();
+     createUnitButton();
++    createCurrencyButton();
++    // the timer, the stopwatch and the alarm in a folder
++    static lv_image_dsc_t timeIcon;
++    beginAppFolder(&timeFolder, shapeIcon(timeIcon, timeIconShape), _("Time"));
+     createTimerButton();
+     createAlarmButton();
++    endAppFolder();
++    // the utilities, the SD card shown elsewhere or copied to a USB stick, the games, and the tools for
++    // cryptography, each in a folder
++    static lv_image_dsc_t utilitiesIcon, fileTransferIcon, gamesIcon, cryptoIcon;
++    beginAppFolder(&utilitiesFolder, shapeIcon(utilitiesIcon, utilitiesIconShape), _("Utilities"));
++    createQrButton();
++    static lv_image_dsc_t btKeyboardIcon;
++    createAppTile(shapeIcon(btKeyboardIcon, btKeyboardIconShape), _("BT keyboard"), btKeyboardOpen);
++    beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
++    beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
++    endAppFolder();
+     // the home tab's frame is gone (see apply_style_home_container_style), its shadow too
+     lv_obj_set_style_shadow_width(objects.home_container, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    createHomeTabs();
+     createPinKeypads();
+     createControlRowSetting();
+     createClockSetting();
+@@ -15749,7 +16214,6 @@ void TFTView_320x240::setGroupFocus(lv_obj_t *panel)
+                                                                           : lovedOnes.close);
+         else
+             lv_group_focus_obj(appsTabShown ? firstAppTile : objects.home_mail_button);
+-        lv_group_focus_obj(objects.home_mail_button);
+     } else if (panel == objects.nodes_panel) {
+         reconcileVirtualNodeListInputGroup(true);
+         if (virtualNodeList) {
+@@ -15867,8 +16331,12 @@ void TFTView_320x240::setInputGroup(lv_group_t *group, bool restoreFocusState)
+         lv_indev_set_group(inputdriver->getEncoder(), inputGroup);
+ 
+ #ifdef USE_X11
++    // the simulator's keyboard and mouse wheel: LVGL's keypad and encoder of the X11 window, which aren't the input driver's
+     if (inputGroup) {
+         for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev; indev = lv_indev_get_next(indev))
++            if ((lv_indev_get_type(indev) == LV_INDEV_TYPE_KEYPAD && indev != inputdriver->getKeyboard()) ||
++                (lv_indev_get_type(indev) == LV_INDEV_TYPE_ENCODER && indev != inputdriver->getEncoder()))
++                lv_indev_set_group(indev, inputGroup); // and its mouse wheel, which goes along the group like the trackball
+     }
+ #endif
+ 

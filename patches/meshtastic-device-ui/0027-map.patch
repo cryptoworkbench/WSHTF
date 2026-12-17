@@ -1,0 +1,2920 @@
+diff --git a/generated/ui_320x240/styles.c b/generated/ui_320x240/styles.c
+index 3f829a906d1d7eb7f482533e5a604848611561f3..9d8e2141791d88fcb2f6e14d49aaf19c226dd139 100644
+--- a/generated/ui_320x240/styles.c
++++ b/generated/ui_320x240/styles.c
+@@ -997,9 +997,10 @@ void remove_style_statistics_table_style(lv_obj_t *obj) {
+ 
+ void init_style_map_arrow_style_MAIN_DEFAULT(lv_style_t *style) {
+     lv_style_set_bg_opa(style, 0);
+-    lv_style_set_bg_image_recolor_opa(style, 180);
+-    lv_style_set_bg_image_opa(style, 180);
+-    lv_style_set_bg_image_recolor(style, lv_color_hex(0x011689));
++    // fully opaque clear blue, the half transparent navy was hard to see on the map
++    lv_style_set_bg_image_recolor_opa(style, 255);
++    lv_style_set_bg_image_opa(style, 255);
++    lv_style_set_bg_image_recolor(style, lv_color_hex(0x1e6bff));
+ };
+ 
+ lv_style_t *get_style_map_arrow_style_MAIN_DEFAULT() {
+diff --git a/include/graphics/map/MapPanel.h b/include/graphics/map/MapPanel.h
+index a7cdcd088e4dd18131d51e17f0c8b166f70c2a6e..b10518bd4417f293a5032498ad3e6fdf4cd76250 100644
+--- a/include/graphics/map/MapPanel.h
++++ b/include/graphics/map/MapPanel.h
+@@ -41,6 +41,8 @@ class MapPanel
+     // set new home position
+     void setHomeLocation(float lat, float lon);
+     void setScrolledPosition(float lat, float lon);
++    // the location in the middle of the panel
++    void getScrolledLocation(float &lat, float &lon) const;
+     void setGpsPosition(float lat, float lon);
+     bool scroll(int16_t deltaX, int16_t deltaY, uint16_t fraction = 3); // -1, 0, +1, 1/3
+     void moveHome(bool zoomDefault = true);
+@@ -57,6 +59,13 @@ class MapPanel
+     void setHomeLocationImage(lv_obj_t *img);
+     void setGpsPositionImage(lv_obj_t *img);
+     void setNoTileImage(const lv_image_dsc_t *img_src);
++    // a second map drawn over the tiles (none: no second map), always opaque
++    void setOverlay(MapTile::OverlayLoader loader);
++    // the colours drawn transparent in the second map (redraws it), and the second map's colour at px/py
++    void setOverlayColorKeys(const MapTile::ColorKeys &keys);
++    bool overlayColorAt(int16_t px, int16_t py, uint8_t &r, uint8_t &g, uint8_t &b) const;
++    // the second map's most common colours (RGB565) in its tiles, most common first; total: the pixels counted
++    int overlayTopColors(uint16_t *colors, uint32_t *counts, int max, uint32_t &total) const;
+     void forceRedraw(bool onlyObjects = false);
+     bool redrawComplete(void) { return redrawCompleted; }
+     // for debugging
+diff --git a/include/graphics/map/MapTile.h b/include/graphics/map/MapTile.h
+index bc996b5dc296605acabc8f5e4b2dab2fb3e9a949..e4980adffaff09ca2cfc48db20e467e88f9ee9cf 100644
+--- a/include/graphics/map/MapTile.h
++++ b/include/graphics/map/MapTile.h
+@@ -1,6 +1,7 @@
+ #include "graphics/map/OSMTiles.h"
+ #include "lvgl.h"
+ #include "stdint.h"
++#include <functional>
+ 
+ /**
+  * Map tile graphical element. Creates and loads a tile image using the OSMTile provider.
+@@ -21,11 +22,87 @@ class MapTile : public OSMTiles<lv_obj_t>::Tile
+     void removeImage(void);
+     ~MapTile();
+ 
++    // a second map drawn over the tiles: loads the image of tile zoom/x/y into img, false if there is none
++    using OverlayLoader = std::function<bool(uint8_t zoom, uint32_t x, uint32_t y, lv_obj_t *img)>;
++    static OverlayLoader overlayLoader; // none: no second map
++
++    // colours of the second map that are drawn transparent (e.g. water, forest): pixels within tolerance of one
++    // (largest difference of the 8-bit R, G and B) are fully transparent, all others fully opaque (the second map
++    // itself is always drawn opaque); tolerance 0 is that colour only, for maps of flat colours, which keeps the
++    // halos around their text
++    struct ColorKey {
++        uint8_t r = 0, g = 0, b = 0;
++        uint8_t tolerance = 24;
++        int distance(uint8_t cr, uint8_t cg, uint8_t cb) const
++        {
++            return LV_MAX(LV_MAX(LV_ABS(cr - r), LV_ABS(cg - g)), LV_ABS(cb - b));
++        }
++    };
++    struct ColorKeys {
++        static constexpr int MAX = 8; // all of P's suggestions
++        static constexpr int MAX_HALO = 2;
++        ColorKey key[MAX];
++        uint8_t count = 0; // the newest last
++        // pixels this close (0-2) to a pixel that stays stay too: a rim around text and lines (the text of
++        // schematic maps has a halo in the land colour, so making land transparent would take it away)
++        uint8_t halo = 1;
++        // the halo's colour: the map's own pixels, or a colour over them (a fixed one, or one set by hand); saved
++        // by number, so new ones go at the end; a pixel painted in it gets alpha
++        // HALO_ALPHA (looks opaque), so the colour counts can leave it out
++        enum HaloColor : uint8_t {
++            HALO_MAP,
++            HALO_WHITE,
++            HALO_BLACK,
++            HALO_PICKED,
++            HALO_YELLOW,
++            HALO_RED,
++            HALO_CYAN,
++            HALO_MAGENTA,
++            HALO_ORANGE,
++            HALO_COLORS
++        };
++        static constexpr uint8_t HALO_ALPHA = 254;
++        uint8_t haloColor = HALO_MAP;
++        uint8_t haloR = 0x00, haloG = 0xFF, haloB = 0x00; // the picked colour
++        // the halo's colour, false for the map's own
++        bool haloRGB(uint8_t &r, uint8_t &g, uint8_t &b) const
++        {
++            static const uint8_t fixed[HALO_COLORS][3] = {{0, 0, 0},     {255, 255, 255}, {0, 0, 0},
++                                                          {0, 0, 0},     {255, 255, 0},   {255, 0, 0},
++                                                          {0, 255, 255}, {255, 0, 255},   {255, 128, 0}};
++            if (haloColor == HALO_MAP || haloColor >= HALO_COLORS)
++                return false;
++            const bool picked = haloColor == HALO_PICKED;
++            r = picked ? haloR : fixed[haloColor][0];
++            g = picked ? haloG : fixed[haloColor][1];
++            b = picked ? haloB : fixed[haloColor][2];
++            return true;
++        }
++        // the colour whose range holds r/g/b, -1 if none
++        int find(uint8_t r, uint8_t g, uint8_t b) const
++        {
++            for (int i = 0; i < count; i++)
++                if (key[i].distance(r, g, b) <= key[i].tolerance)
++                    return i;
++            return -1;
++        }
++    };
++    static ColorKeys overlayKeys;
++    // the second map's decoded tile image (nullptr if none), and its colour at px/py in the parent panel (false if
++    // no second-map tile is there)
++    const lv_image_dsc_t *overlayImage(void) const;
++    bool overlayColor(int16_t px, int16_t py, uint8_t &r, uint8_t &g, uint8_t &b) const;
++
+     bool isPending = false; // enqueued in AsyncTileLoader, result not yet applied
+ 
+   protected:
+-    int16_t x;     // x-pos in parent panel
+-    int16_t y;     // y-pos in parent panel
+-    lv_obj_t *img; // lvgl tile image
+-    lv_obj_t *lbl; // debug label
++    void loadOverlay(lv_obj_t *p);
++    static void applyColorKey(lv_obj_t *image);
++    static void deleteImage(lv_obj_t *image);
++
++    int16_t x;         // x-pos in parent panel
++    int16_t y;         // y-pos in parent panel
++    lv_obj_t *img;     // lvgl tile image
++    lv_obj_t *lbl;     // debug label
++    lv_obj_t *overlay; // lvgl image of the second map's tile, over img
+ };
+\ No newline at end of file
+diff --git a/include/graphics/map/PMTileService.h b/include/graphics/map/PMTileService.h
+index 444ed889e707308426cea75542d7744e88234550..c5ec42b9613f08022245a732f940f39801a67d66 100644
+--- a/include/graphics/map/PMTileService.h
++++ b/include/graphics/map/PMTileService.h
+@@ -22,6 +22,9 @@ class PMTileService : public ITileService
+     bool load(const char *name, void *img) override;
+     bool save(const char *name, void *img, size_t len) override;
+ 
++    // serve the archive of this style instead of the selected one (empty: the selected one)
++    void setStyle(const char *style);
++
+   protected:
+     // the archive tracks the selected style and the storage mount; reopens when either changes
+     bool openArchive(void);
+@@ -36,6 +39,7 @@ class PMTileService : public ITileService
+     ITileService *fallback;
+     std::unique_ptr<IFile> archive;
+     char openedStyle[MapTileSettings::TILE_STYLE_SIZE];
++    char fixedStyle[MapTileSettings::TILE_STYLE_SIZE]; // style set with setStyle()
+     uint32_t openedGeneration;
+     bool archiveValid;
+ 
+diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
+index c7fb9b3876526013b3c2eb5418dec425deec220a..bf42d9a2f1ce0236e49788c2e8c4e86e49037f44 100644
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -13,6 +13,7 @@
+ #include <string>
+ 
+ class MapPanel;
++class PMTileService;
+ class TFTView_Debug;
+ class IStorage;
+ struct StorageInfo;
+@@ -66,6 +67,8 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     void enableGps(void);
+     // Alt+C (Ctrl+L in the simulator) locks the screen from anywhere; true when the key was it
+     static bool lockKey(lv_indev_t *indev, uint32_t key);
++    // keyboard keys that move, zoom or pick the map directly, whatever has the focus; true when the key was used
++    static bool mapKey(lv_indev_t *indev, uint32_t key);
+     // keyboard keys that zoom, move or toggle fullscreen in the loved ones viewer; true when the key was used
+     static bool lovedOnesKey(lv_indev_t *indev, uint32_t key);
+ 
+@@ -654,12 +657,49 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     static void ui_event_mapDrag(lv_event_t *e);
+     static void ui_event_arrow(lv_event_t *e);
+     static void ui_event_navHome(lv_event_t *e);
++    void createMapPin(void);
++    void updateMapPinButton(void);
++    void updateMapPinLabel(void);
++    void setMapPinMode(bool on);
++    void setFixedPositionHere(void);
++    void removeFixedPosition(void);
+     static void ui_event_zoomSlider(lv_event_t *e);
+     static void ui_event_zoomIn(lv_event_t *e);
+     static void ui_event_zoomOut(lv_event_t *e);
+     static void ui_event_lockGps(lv_event_t *e);
+     static void ui_event_mapBrightnessSlider(lv_event_t *e);
+     static void ui_event_mapContrastSlider(lv_event_t *e);
++    // map menu: the Background (selected style) and Foreground map lists; the foreground map is drawn over
++    // the background one with an opacity; the brightness and contrast sliders only show when asked for
++    void createMapLayerMenu(void);
++    void layoutMapMenu(void);
++    void openMapMenu(lv_obj_t *focus);
++    lv_obj_t *mapMenuFirst(void);
++    void showMapSliders(bool show);
++    void setForegroundMap(const char *style, bool store);
++    // T: a colour picker over the map, moved with the letter keys; the foreground map's colour under its tip is
++    // added to the (at most eight) colours drawn transparent; R and F widen and narrow the newest one's range
++    bool colorPicking(void);
++    void startColorPick(void);
++    bool colorPickKey(uint32_t key);
++    void moveColorPick(int32_t dx, int32_t dy);
++    void endColorPick(bool pick);
++    void pickTransparentColor(int32_t px, int32_t py);
++    void setTransparentRange(int32_t step);
++    // P: the foreground map's most common colours beside the transparent ones, each switched with Enter
++    bool colorPaletteShown(void);
++    void openColorPalette(void);
++    bool colorPaletteKey(uint32_t key);
++    void togglePaletteColor(int column, int row);
++    void closeColorPalette(void);
++    // O: the halo kept around the foreground's text and lines; Shift+O or I: its colour; U: the picked one by hand
++    void cycleTransparentHalo(void);
++    void cycleHaloColor(void);
++    bool haloEditorShown(void);
++    void openHaloEditor(void);
++    bool haloEditorKey(uint32_t key);
++    void closeHaloEditor(void);
++    static void ui_event_map_foreground_dropdown(lv_event_t *e);
+     static void ui_event_mapNodeButton(lv_event_t *e);
+     static void ui_event_chatNodeButton(lv_event_t *e);
+     static void ui_event_positionButton(lv_event_t *e);
+@@ -723,6 +763,8 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     lv_obj_t *qr;                                         // qr code
+     lv_obj_t *aboutPublicKey = nullptr;                   // public key line in the about panel
+     MapPanel *map = nullptr;                              // map
++    PMTileService *foregroundService = nullptr;           // tiles of the foreground map
++    std::string foregroundStyle;                          // foreground map ("": none)
+     std::unordered_map<uint32_t, lv_obj_t *> nodeObjects; // nodeObjects displayed on map
+     struct ShortName4 {
+         char value[5];
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+index b941191fd8a88ead5bbce4f4e1b54762d528bae6..227983a83eddc14a79f73866dce179f4fa8b97ec 100644
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -194,6 +194,7 @@ static bool lastAppTile(lv_obj_t *obj)
+ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+ {
+         TFTView_320x240::lovedOnesKey(indev, key) ||
++        return 0; // used up
+     bool slide = key == 'a' || key == 'A' || key == 'd' || key == 'D';
+     bool up = key == 'w' || key == 'W' || key == 'k' || key == 'K';
+     if (!slide && !up && key != 's' && key != 'S' && key != 'j' && key != 'J')
+@@ -222,7 +223,11 @@ static void keypadRead(lv_indev_t *indev, lv_indev_data_t *data)
+             hook.key = data->key;
+             hook.sent = focusKey(indev, data->key);
+         }
++        // every key keeps the device awake, also one used up here (the map's keys), from when its work is done
++        lv_display_trigger_activity(lv_display_get_default());
+         data->key = hook.sent;
++        if (!hook.sent) // a key that was used up isn't passed on
++            data->state = LV_INDEV_STATE_RELEASED;
+     } else {
+         if (hook.key && (data->key == hook.key || data->key == 0))
+             data->key = hook.sent;
+@@ -17407,6 +17412,7 @@ void TFTView_320x240::ui_events_init(void)
+     lv_obj_add_event_cb(objects.map_url_dropdown, ui_event_map_url_dropdown, LV_EVENT_VALUE_CHANGED, NULL);
+     lv_obj_add_event_cb(objects.map_url_textarea, ui_event_map_url_textarea, LV_EVENT_KEY, NULL);
+     lv_obj_add_event_cb(objects.map_url_textarea, ui_event_map_url_textarea, LV_EVENT_READY, NULL);
++    createMapLayerMenu();
+ 
+     // tools buttons
+     lv_obj_add_event_cb(objects.tools_mesh_detector_button, ui_event_mesh_detector, LV_EVENT_CLICKED, 0);
+@@ -17887,6 +17893,127 @@ void TFTView_320x240::showMapControls(bool show)
+         lv_obj_set_hidden(objects.zoom_slider, true);
+ }
+ 
++/**
++ * @brief on the map, W A S D and the vi keys H J K L move it and + - zoom it, whatever has the keypad focus
++ *        (the map buttons, or nothing after a tap on the map button hid them); they also bring the buttons back;
++ *        M opens the map menu with its list of maps, B shows its brightness and contrast sliders, T shows a colour picker to make a foreground colour transparent (R and F
++ *        widen and narrow the range of colours), P a list of the foreground's most common colours to choose from,
++ *        O the halo kept around the foreground's text and lines (1 pixel, 2, none), Shift+O or I its colour (the
++ *        map's own, fixed ones, the picked one), U sets the picked one by hand
++ */
++bool TFTView_320x240::mapKey(lv_indev_t *indev, uint32_t key)
++{
++    // T's colour picker, P's colour list and U's halo colour take all keys while they're shown on the map
++    if (gui && (gui->colorPicking() || gui->colorPaletteShown() || gui->haloEditorShown())) {
++        if (gui->activePanel == objects.map_panel && gui->activeSettings == eNone && !screenLocked)
++            return gui->colorPicking()        ? gui->colorPickKey(key)
++                   : gui->colorPaletteShown() ? gui->colorPaletteKey(key)
++                                              : gui->haloEditorKey(key);
++        gui->endColorPick(false);
++        gui->closeColorPalette();
++        gui->closeHaloEditor();
++    }
++    if (!gui || !gui->map || gui->activePanel != objects.map_panel || gui->activeSettings != eNone || screenLocked)
++        return false;
++    // the keys stay letters in the button menu and the map's URL field, and in the map menu all but M B T R F P O I U
++    // do
++    lv_group_t *group = lv_indev_get_group(indev);
++    lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
++    if (group == groups.mainButtons || (focused && lv_obj_has_class(focused, &lv_textarea_class)))
++        return false;
++    // M (also with Shift, Alt, or sym, which types the . printed on it) opens the map menu with the background
++    // map list dropped down; again it closes the list
++    if (key == 'm' || key == 'M' || key == '.') {
++        lv_obj_t *dropdown = objects.map_style_dropdown;
++        if (lv_dropdown_is_open(dropdown)) {
++            lv_dropdown_close(dropdown);
++            return true;
++        }
++        ILOG_DEBUG("mapKey '%c' opens the map list", (char)key);
++        if (lv_obj_is_hidden(dropdown)) { // no maps on the SD card
++            gui->openMapMenu(gui->mapMenuFirst());
++            return true;
++        }
++        gui->openMapMenu(dropdown);
++        lv_dropdown_open(dropdown);
++        return true;
++    }
++    // B shows or hides the map's brightness and contrast sliders (in the map menu, opening it if needed)
++    if (key == 'b' || key == 'B') {
++        const bool show = lv_obj_is_hidden(objects.map_brightness_slider) ||
++                          lv_obj_is_hidden(objects.map_osd_panel);
++        gui->showMapSliders(show);
++        gui->openMapMenu(show ? objects.map_brightness_slider
++                              : (focused == objects.map_brightness_slider || focused == objects.map_contrast_slider
++                                     ? gui->mapMenuFirst()
++                                     : focused));
++        return true;
++    }
++    // T shows the colour picker; R and F widen and narrow the range of the newest transparent colour
++    if (key == 't' || key == 'T') {
++        gui->startColorPick();
++        return true;
++    }
++    // P lists the foreground map's most common colours, to make them transparent; O sets the halo around what stays
++    if (key == 'p' || key == 'P') {
++        gui->openColorPalette();
++        return true;
++    }
++    if (key == 'o') {
++        gui->cycleTransparentHalo();
++        return true;
++    }
++    if (key == 'O' || key == 'i' || key == 'I') {
++        gui->cycleHaloColor();
++        return true;
++    }
++    if (key == 'u' || key == 'U') {
++        gui->openHaloEditor();
++        return true;
++    }
++    if (key == 'r' || key == 'R' || key == 'f' || key == 'F') {
++        const bool wider = key == 'r' || key == 'R';
++        gui->setTransparentRange(wider ? 8 : -8);
++        return true;
++    }
++    if (!lv_obj_is_hidden(objects.map_osd_panel))
++        return false;
++
++    lv_obj_t *button = nullptr; // the map button whose click does it
++    switch (key >= 'A' && key <= 'Z' ? key + ('a' - 'A') : key) {
++    case 'w':
++    case 'k':
++        button = objects.arrow_up_button;
++        break;
++    case 's':
++    case 'j':
++        button = objects.arrow_down_button;
++        break;
++    case 'a':
++    case 'h':
++        button = objects.arrow_left_button;
++        break;
++    case 'd':
++    case 'l':
++        button = objects.arrow_right_button;
++        break;
++    case '+':
++        button = objects.zoom_in_button;
++        break;
++    case '-':
++        button = objects.zoom_out_button;
++        break;
++    default:
++        return false;
++    }
++    ILOG_DEBUG("mapKey '%c' (buttons %s)", (char)key,
++               lv_obj_is_hidden(objects.navigation_panel) ? "hidden" : "shown");
++    if (lv_obj_is_hidden(objects.navigation_panel))
++        gui->showMapControls(true);
++    lv_obj_send_event(button, LV_EVENT_CLICKED, nullptr);
++    return true;
++}
++
+ void TFTView_320x240::ui_event_MapPanel(lv_event_t *e)
+ {
+     using input_policy::FocusSemantic;
+@@ -18017,10 +18144,7 @@ void TFTView_320x240::ui_event_MapButton(lv_event_t *e)
+         }
+         lv_obj_set_hidden(objects.map_osd_panel, true);
+     } else if (event_code == LV_EVENT_LONG_PRESSED && THIS->activeSettings == eNone) {
+-        input_policy::InputContextState::instance().setFocusSemantic(input_policy::FocusSemantic::Unknown);
+-        lv_obj_set_hidden(objects.map_osd_panel, false);
+-        THIS->setInputGroup(THIS->defaultPanelGroup);
+-        lv_group_focus_obj(objects.map_brightness_slider);
++        THIS->openMapMenu(THIS->mapMenuFirst());
+         ignoreClicked = true;
+     }
+ }
+@@ -19313,102 +19437,1427 @@ void TFTView_320x240::pinKeyPressed(char key)
+             lv_label_set_text(objects.lock_screen_digits_label, _("wrong PIN"));
+         }
+         break;
+-    }
+-    case 'D': {
+-        if (pinKeys > 0)
+-            showPinDigits(--pinKeys);
++    }
++    case 'D': {
++        if (pinKeys > 0)
++            showPinDigits(--pinKeys);
++        break;
++    }
++    default:
++        if (key >= '0' && key <= '9' && pinKeys < maxPinLength) {
++            pinEntered[pinKeys++] = key;
++            showPinDigits(pinKeys);
++        }
++        break;
++    }
++}
++
++void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
++{
++    lv_event_code_t event_code = lv_event_get_code(e);
++    if (event_code == LV_EVENT_CLICKED) {
++        lv_obj_remove_state(objects.settings_backup_checkbox, LV_STATE_CHECKED);
++        lv_obj_remove_state(objects.settings_restore_checkbox, LV_STATE_CHECKED);
++        lv_obj_add_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
++    }
++}
++
++void TFTView_320x240::ui_event_zoomSlider(lv_event_t *e)
++{
++    THIS->map->setZoom(lv_slider_get_value(objects.zoom_slider));
++    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
++}
++
++void TFTView_320x240::ui_event_zoomIn(lv_event_t *e)
++{
++    THIS->map->setZoom(MapTileSettings::getZoomLevel() + 1);
++    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
++}
++
++void TFTView_320x240::ui_event_zoomOut(lv_event_t *e)
++{
++    THIS->map->setZoom(MapTileSettings::getZoomLevel() - 1);
++    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
++}
++
++/**
++ * Two-finger pinch/spread: one zoom level per PINCH_ZOOM_STEP change of the finger distance
++ */
++void TFTView_320x240::ui_event_mapPinch(lv_event_t *e)
++{
++#if LV_USE_GESTURE_RECOGNITION
++    static int applied = 0; // levels already zoomed during the ongoing pinch
++    lv_indev_gesture_state_t state = lv_event_get_gesture_state(e, LV_INDEV_GESTURE_PINCH);
++    float scale = lv_event_get_pinch_scale(e);
++    if (!THIS->map || scale <= 0.0f)
++        return;
++
++    int levels = (int)floorf(fabsf(logf(scale)) / logf(PINCH_ZOOM_STEP));
++    if (scale < 1.0f)
++        levels = -levels;
++
++    bool ended = state == LV_INDEV_GESTURE_STATE_ENDED;
++#ifdef DEBUG_TOUCH_GESTURE
++    ILOG_DEBUG("mapPinch state=%d scale=%.2f levels=%d applied=%d zoom=%d redrawComplete=%d", state, scale, levels, applied,
++               MapTileSettings::getZoomLevel(), THIS->map->redrawComplete());
++#endif
++    if (levels != applied && (ended || THIS->map->redrawComplete())) {
++        THIS->map->setZoom(MapTileSettings::getZoomLevel() + levels - applied);
++        THIS->updateLocationMap(THIS->map->getObjectsOnMap());
++        applied = levels;
++    }
++    if (ended) {
++        applied = 0;
++        // swallow the click the release would otherwise send to the first finger's object
++        lv_indev_reset((lv_indev_t *)lv_event_get_param(e), NULL);
++    }
++#endif
++}
++
++void TFTView_320x240::ui_event_lockGps(lv_event_t *e)
++{
++    bool gpsLocked = lv_obj_has_state(objects.gps_lock_button, LV_STATE_CHECKED);
++    THIS->map->setLocked(gpsLocked);
++    THIS->db.uiConfig.map_data.follow_gps = gpsLocked;
++    THIS->controller->storeUIConfig(THIS->db.uiConfig);
++}
++
++void TFTView_320x240::ui_event_mapBrightnessSlider(lv_event_t *e)
++{
++    uint32_t br = lv_slider_get_value(objects.map_brightness_slider);
++    lv_obj_set_style_bg_color(objects.map_panel, lv_color_make(br, br, br), LV_PART_MAIN);
++    lv_obj_set_style_bg_color(objects.raw_map_panel, lv_color_make(br, br, br), LV_PART_MAIN);
++}
++
++void TFTView_320x240::ui_event_mapContrastSlider(lv_event_t *e)
++{
++    uint32_t ct = lv_slider_get_value(objects.map_contrast_slider);
++    lv_obj_set_style_opa(objects.raw_map_panel, ct, LV_PART_MAIN);
++}
++
++static lv_obj_t *mapBackgroundLabel = nullptr;    // "Background" over the map style list
++static lv_obj_t *mapForegroundLabel = nullptr;    // "Foreground" over the foreground map list
++static lv_obj_t *mapForegroundDropdown = nullptr; // None and the maps on the SD card
++static lv_obj_t *mapOpacityLabel = nullptr;       // a note on the map, shown for a moment
++static lv_timer_t *mapOpacityTimer = nullptr;
++static const char *foregroundFile = "/prefs/mapfore.dat"; // a byte (once the opacity, unused), then the foreground map
++// foreground's transparent colours: 0x80 + (halo + 1) * 16 + their number, then R, G, B and range of each (the
++// newest last), then the halo's colour (HALO_MAP ...) and the picked one's R, G, B; the first version held one
++// colour: on, R, G, B, range
++static const char *transparentFile = "/prefs/mapkey.dat";
++static lv_obj_t *mapKeyRow = nullptr; // the transparent colours' swatches, under the map note
++
++static void storeTransparent(const MapTile::ColorKeys &keys)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(transparentFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", transparentFile);
++        return;
++    }
++    uint8_t data[1 + 4 * MapTile::ColorKeys::MAX + 4] = {(uint8_t)(0x80 | (keys.halo + 1) << 4 | keys.count)};
++    for (int i = 0; i < keys.count; i++) {
++        const MapTile::ColorKey &key = keys.key[i];
++        uint8_t *p = data + 1 + 4 * i;
++        p[0] = key.r;
++        p[1] = key.g;
++        p[2] = key.b;
++        p[3] = key.tolerance;
++    }
++    uint8_t *halo = data + 1 + 4 * keys.count;
++    halo[0] = keys.haloColor;
++    halo[1] = keys.haloR;
++    halo[2] = keys.haloG;
++    halo[3] = keys.haloB;
++    file.write(data, 1 + 4 * keys.count + 4);
++    file.close();
++}
++
++static void loadTransparent(MapTile::ColorKeys &keys)
++{
++    File file = fileSystem.open(transparentFile, "r");
++    if (!file)
++        return;
++    uint8_t data[1 + 4 * MapTile::ColorKeys::MAX + 4] = {};
++    const int len = file.read(data, sizeof(data));
++    file.close();
++    if (len < 1)
++        return;
++    const bool single = !(data[0] & 0x80); // the first version
++    const int count = single ? (len == 5 && data[0]) : LV_MIN(data[0] & 0x0F, MapTile::ColorKeys::MAX);
++    const int halo = single ? 0 : (data[0] >> 4) & 0x07;
++    if (halo)
++        keys.halo = LV_MIN(halo - 1, MapTile::ColorKeys::MAX_HALO);
++    keys.count = 0;
++    for (int i = 0; i < count && 1 + 4 * (i + 1) <= len; i++) {
++        const uint8_t *p = data + 1 + 4 * i;
++        keys.key[keys.count++] = {p[0], p[1], p[2], p[3]};
++    }
++    const uint8_t *tail = data + 1 + 4 * keys.count; // the halo's colour
++    if (!single && tail + 4 <= data + len && tail[0] < MapTile::ColorKeys::HALO_COLORS) {
++        keys.haloColor = tail[0];
++        keys.haloR = tail[1];
++        keys.haloG = tail[2];
++        keys.haloB = tail[3];
++    }
++}
++
++static lv_obj_t *colourSwatch(lv_obj_t *parent)
++{
++    lv_obj_t *swatch = lv_label_create(parent);
++    lv_obj_set_style_text_font(swatch, &ui_font_montserrat_12, LV_PART_MAIN);
++    lv_obj_set_style_text_align(swatch, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
++    lv_obj_set_style_bg_opa(swatch, LV_OPA_COVER, LV_PART_MAIN);
++    lv_obj_set_style_border_color(swatch, lv_color_black(), LV_PART_MAIN);
++    lv_obj_set_style_border_width(swatch, 1, LV_PART_MAIN);
++    lv_obj_set_style_outline_color(swatch, lv_color_white(), LV_PART_MAIN);
++    lv_obj_set_style_outline_width(swatch, 1, LV_PART_MAIN);
++    lv_obj_set_style_pad_hor(swatch, 4, LV_PART_MAIN);
++    lv_obj_set_style_pad_ver(swatch, 2, LV_PART_MAIN);
++    lv_obj_set_style_radius(swatch, 2, LV_PART_MAIN);
++    lv_obj_set_clickable(swatch, false);
++    lv_obj_set_click_focusable(swatch, false);
++    return swatch;
++}
++
++// a swatch filled with the colour, text black or white to show on it
++static void setSwatch(lv_obj_t *swatch, uint8_t r, uint8_t g, uint8_t b)
++{
++    lv_obj_set_style_bg_color(swatch, lv_color_make(r, g, b), LV_PART_MAIN);
++    const bool light = r * 77 + g * 150 + b * 29 > 128 * 256;
++    lv_obj_set_style_text_color(swatch, light ? lv_color_black() : lv_color_white(), LV_PART_MAIN);
++}
++
++/**
++ * shows the map note (e.g. the transparent colours) for a moment; keys: with a swatch of each transparent
++ * colour under it (four in a row), the newest framed, under the middle of the map so the picked spot stays visible
++ * (with two rows of swatches from a bit higher up, to fit)
++ */
++static void flashMapNote(const MapTile::ColorKeys *keys)
++{
++    lv_obj_set_style_border_width(mapOpacityLabel, 0, LV_PART_MAIN);
++    lv_obj_align(mapOpacityLabel, LV_ALIGN_CENTER, 0, !keys ? 0 : keys->count > 4 ? -20 : 30);
++    lv_obj_set_hidden(mapOpacityLabel, false);
++    lv_obj_move_foreground(mapOpacityLabel);
++    if (keys && keys->count) {
++        if (!mapKeyRow) {
++            mapKeyRow = lv_obj_create(lv_obj_get_parent(mapOpacityLabel));
++            lv_obj_remove_style_all(mapKeyRow);
++            lv_obj_set_size(mapKeyRow, 312, LV_SIZE_CONTENT);
++            lv_obj_set_flex_flow(mapKeyRow, LV_FLEX_FLOW_ROW_WRAP);
++            lv_obj_set_flex_align(mapKeyRow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++            lv_obj_set_style_pad_all(mapKeyRow, 3, LV_PART_MAIN);
++            lv_obj_set_style_pad_column(mapKeyRow, 6, LV_PART_MAIN);
++            lv_obj_set_style_pad_row(mapKeyRow, 5, LV_PART_MAIN);
++            lv_obj_set_ignore_layout(mapKeyRow, true);
++            lv_obj_set_floating(mapKeyRow, true);
++            lv_obj_set_clickable(mapKeyRow, false);
++            lv_obj_set_scrollable(mapKeyRow, false);
++            for (int i = 0; i < MapTile::ColorKeys::MAX; i++)
++                colourSwatch(mapKeyRow);
++        }
++        for (int i = 0; i < MapTile::ColorKeys::MAX; i++) {
++            lv_obj_t *swatch = lv_obj_get_child(mapKeyRow, i);
++            lv_obj_set_hidden(swatch, i >= keys->count);
++            if (i >= keys->count)
++                continue;
++            const MapTile::ColorKey &key = keys->key[i];
++            lv_label_set_text_fmt(swatch, _("#%02X%02X%02X\nrange %d"), key.r, key.g, key.b, (int)key.tolerance);
++            setSwatch(swatch, key.r, key.g, key.b);
++            lv_obj_set_style_outline_width(swatch, i == keys->count - 1 ? 3 : 1, LV_PART_MAIN);
++        }
++        lv_obj_set_hidden(mapKeyRow, false);
++        lv_obj_move_foreground(mapKeyRow);
++        lv_obj_update_layout(mapOpacityLabel);
++        lv_obj_align_to(mapKeyRow, mapOpacityLabel, LV_ALIGN_OUT_BOTTOM_MID, 0, 2);
++    } else if (mapKeyRow) {
++        lv_obj_set_hidden(mapKeyRow, true);
++    }
++    if (!mapOpacityTimer) {
++        mapOpacityTimer = lv_timer_create(
++            [](lv_timer_t *timer) {
++                lv_obj_set_hidden(mapOpacityLabel, true);
++                if (mapKeyRow)
++                    lv_obj_set_hidden(mapKeyRow, true);
++                lv_timer_pause(timer);
++            },
++            2500, nullptr);
++    }
++    lv_timer_reset(mapOpacityTimer);
++    lv_timer_resume(mapOpacityTimer);
++}
++
++static void storeForeground(const std::string &style)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(foregroundFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", foregroundFile);
++        return;
++    }
++    const uint8_t opa = 100;
++    file.write(&opa, 1);
++    file.write((const uint8_t *)style.c_str(), style.size());
++    file.close();
++}
++
++static void loadForeground(std::string &style)
++{
++    File file = fileSystem.open(foregroundFile, "r");
++    if (!file)
++        return;
++    uint8_t opa = 0;
++    char name[MapTileSettings::TILE_STYLE_SIZE] = {};
++    file.read(&opa, 1);
++    const int len = file.read((uint8_t *)name, sizeof(name) - 1);
++    file.close();
++    style = len > 0 ? std::string(name, len) : std::string();
++}
++
++static lv_obj_t *mapMenuLabel(const char *text)
++{
++    lv_obj_t *label = lv_label_create(objects.map_osd_panel);
++    lv_obj_set_size(label, LV_PCT(78), LV_SIZE_CONTENT);
++    lv_obj_set_style_align(label, LV_ALIGN_TOP_MID, LV_PART_MAIN);
++    lv_obj_set_style_text_font(label, &ui_font_montserrat_12, LV_PART_MAIN);
++    lv_obj_set_style_bg_opa(label, 220, LV_PART_MAIN);
++    lv_obj_set_style_pad_hor(label, 4, LV_PART_MAIN);
++    lv_obj_set_style_radius(label, 3, LV_PART_MAIN);
++    lv_label_set_text(label, text);
++    return label;
++}
++
++/**
++ * @brief adds the Background and Foreground labels and the foreground map list to the map menu, and hides
++ *        its brightness and contrast sliders (B shows them)
++ */
++void TFTView_320x240::createMapLayerMenu(void)
++{
++    mapBackgroundLabel = mapMenuLabel(_("Background"));
++    mapForegroundLabel = mapMenuLabel(_("Foreground"));
++    mapForegroundDropdown = lv_dropdown_create(objects.map_osd_panel);
++    lv_obj_set_size(mapForegroundDropdown, LV_PCT(78), LV_SIZE_CONTENT);
++    lv_dropdown_set_options(mapForegroundDropdown, _("None"));
++    lv_obj_set_event_bubble(mapForegroundDropdown, true);
++    lv_obj_set_gesture_bubble(mapForegroundDropdown, false);
++    add_style_drop_down_style(mapForegroundDropdown);
++    lv_obj_set_style_align(mapForegroundDropdown, LV_ALIGN_TOP_MID, LV_PART_MAIN);
++    lv_obj_set_style_pad_top(mapForegroundDropdown, 2, LV_PART_MAIN);
++    lv_obj_set_style_pad_bottom(mapForegroundDropdown, 2, LV_PART_MAIN);
++    lv_obj_set_style_pad_left(mapForegroundDropdown, 4, LV_PART_MAIN);
++    lv_obj_set_style_pad_row(mapForegroundDropdown, 2, LV_PART_MAIN);
++    lv_obj_set_style_pad_column(mapForegroundDropdown, 2, LV_PART_MAIN);
++    lv_obj_add_event_cb(mapForegroundDropdown, ui_event_map_foreground_dropdown, LV_EVENT_VALUE_CHANGED, NULL);
++
++    // focus in the order shown: background list, foreground list, sliders, URL
++    lv_group_t *group = lv_obj_get_group(objects.map_style_dropdown);
++    if (group) {
++        for (lv_obj_t *obj : {objects.map_style_dropdown, mapForegroundDropdown, objects.map_brightness_slider,
++                              objects.map_contrast_slider, objects.map_url_dropdown, objects.map_url_textarea,
++                              objects.keyboard_button_12}) {
++            if (obj != mapForegroundDropdown && lv_obj_get_group(obj) != group)
++                continue;
++            if (lv_obj_get_group(obj))
++                lv_group_remove_obj(obj);
++            lv_group_add_obj(group, obj);
++        }
++    }
++
++    mapOpacityLabel = lv_label_create(lv_obj_get_parent(objects.map_osd_panel));
++    lv_obj_set_size(mapOpacityLabel, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++    lv_obj_set_align(mapOpacityLabel, LV_ALIGN_CENTER);
++    lv_obj_set_style_bg_color(mapOpacityLabel, lv_color_black(), LV_PART_MAIN);
++    lv_obj_set_style_bg_opa(mapOpacityLabel, 180, LV_PART_MAIN);
++    lv_obj_set_style_text_color(mapOpacityLabel, lv_color_white(), LV_PART_MAIN);
++    lv_obj_set_style_pad_all(mapOpacityLabel, 6, LV_PART_MAIN);
++    lv_obj_set_style_radius(mapOpacityLabel, 4, LV_PART_MAIN);
++    lv_obj_set_hidden(mapOpacityLabel, true);
++    lv_obj_set_clickable(mapOpacityLabel, false);
++
++    showMapSliders(false);
++}
++
++/**
++ * @brief stacks the map menu's rows from the top, leaving out the hidden ones: Background, its list,
++ *        Foreground, its list, the brightness and contrast sliders, and the URL list or field
++ */
++void TFTView_320x240::layoutMapMenu(void)
++{
++    // the labels look like the lists under them, in the current theme
++    const bool lists = !lv_obj_is_hidden(objects.map_style_dropdown);
++    for (lv_obj_t *label : {mapBackgroundLabel, mapForegroundLabel}) {
++        lv_obj_set_style_bg_color(label, lv_obj_get_style_bg_color(objects.map_style_dropdown, LV_PART_MAIN), LV_PART_MAIN);
++        lv_obj_set_style_text_color(label, lv_obj_get_style_text_color(objects.map_style_dropdown, LV_PART_MAIN),
++                                    LV_PART_MAIN);
++        lv_obj_set_hidden(label, !lists);
++    }
++    lv_obj_set_hidden(mapForegroundDropdown, !lists);
++
++    lv_obj_update_layout(objects.map_osd_panel);
++    int32_t y = 0;
++    for (lv_obj_t *row : {mapBackgroundLabel, objects.map_style_dropdown, mapForegroundLabel, mapForegroundDropdown,
++                          objects.map_brightness_slider, objects.map_contrast_slider}) {
++        if (lv_obj_is_hidden(row))
++            continue;
++        if (lv_obj_has_class(row, &lv_slider_class)) {
++            lv_obj_set_y(row, y + 9); // room for the knob
++            y += 26;
++        } else {
++            lv_obj_set_y(row, y);
++            y += lv_obj_get_height(row) + (lv_obj_has_class(row, &lv_label_class) ? 1 : 4);
++        }
++    }
++    // only one of the URL list and the URL field shows
++    lv_obj_set_y(objects.map_url_dropdown, y);
++    lv_obj_set_y(objects.map_url_panel, y);
++    lv_obj_set_height(objects.map_osd_panel, LV_MAX(180, y + LV_MAX(lv_obj_get_height(objects.map_url_dropdown),
++                                                                   lv_obj_get_height(objects.map_url_panel)) + 2));
++}
++
++/**
++ * @brief opens the map menu (as a long press on the map button does) with the focus on focus
++ */
++void TFTView_320x240::openMapMenu(lv_obj_t *focus)
++{
++    input_policy::InputContextState::instance().setFocusSemantic(input_policy::FocusSemantic::Unknown);
++    lv_obj_set_hidden(objects.map_osd_panel, false);
++    // WiFi may have been switched since the URL field was last shown
++    showUrlInputArea(TileProvider::providers().empty());
++    setInputGroup(defaultPanelGroup);
++    layoutMapMenu();
++    lv_group_focus_obj(focus ? focus : mapMenuFirst());
++}
++
++/**
++ * @brief the map menu's first item: the background map list, or without maps the brightness slider (shown)
++ */
++lv_obj_t *TFTView_320x240::mapMenuFirst(void)
++{
++    if (!lv_obj_is_hidden(objects.map_style_dropdown))
++        return objects.map_style_dropdown;
++    showMapSliders(true);
++    return objects.map_brightness_slider;
++}
++
++void TFTView_320x240::showMapSliders(bool show)
++{
++    lv_obj_set_hidden(objects.map_brightness_slider, !show);
++    lv_obj_set_hidden(objects.map_contrast_slider, !show);
++    layoutMapMenu();
++}
++
++/**
++ * @brief draws the map style (directory name) over the background map, or no foreground map for ""
++ */
++void TFTView_320x240::setForegroundMap(const char *style, bool store)
++{
++    foregroundStyle = style ? style : "";
++    if (map) {
++        if (foregroundStyle.empty() || !storage) {
++            map->setOverlay(nullptr);
++        } else {
++            if (!foregroundService)
++                foregroundService = new PMTileService(*storage, new StorageTileService(*storage));
++            foregroundService->setStyle(foregroundStyle.c_str());
++            char dir[MapTileSettings::TILE_STYLE_SIZE];
++            MapTileSettings::styleToDir(foregroundStyle.c_str(), dir, sizeof(dir));
++            map->setOverlay([this, tileDir = std::string(dir)](uint8_t zoom, uint32_t x, uint32_t y, lv_obj_t *img) {
++                char name[IMG_PATH_LEN];
++                snprintf(name, sizeof(name), "%s/%s/%u/%u/%u.%s", MapTileSettings::getPrefix(), tileDir.c_str(),
++                         (unsigned)zoom, (unsigned)x, (unsigned)y, MapTileSettings::getTileFormat());
++                return foregroundService->load(name, img);
++            });
++        }
++    }
++    if (store)
++        storeForeground(foregroundStyle);
++}
++
++// the transparent colours drawn, saved and shown with the note text
++static void setTransparent(MapPanel *map, const MapTile::ColorKeys &keys, const char *text)
++{
++    map->setOverlayColorKeys(keys);
++    storeTransparent(keys);
++    lv_label_set_text(mapOpacityLabel, text);
++    flashMapNote(&keys);
++}
++
++// the halo (its width or colour) drawn, saved and shown with the note text only, framed in the halo's colour (none:
++// the map's own); the transparent colours' swatches are for changes to those
++static void setHalo(MapPanel *map, const MapTile::ColorKeys &keys, const char *text)
++{
++    map->setOverlayColorKeys(keys);
++    storeTransparent(keys);
++    lv_label_set_text(mapOpacityLabel, text);
++    flashMapNote(nullptr);
++    uint8_t r, g, b;
++    if (keys.halo && keys.haloRGB(r, g, b)) {
++        lv_obj_set_style_border_color(mapOpacityLabel, lv_color_make(r, g, b), LV_PART_MAIN);
++        lv_obj_set_style_border_width(mapOpacityLabel, 4, LV_PART_MAIN);
++    }
++}
++
++// P's list: left the foreground map's eight most common colours on the screen, counted when it opens, right the
++// transparent colours, kept up to date (one switched off stays while it's open, to switch back on), those matching
++// a colour on the left first in the left's order; a grid of swatches with a heading over each column and the keys
++// under them
++static constexpr int PALETTE_SIZE = 8; // rows
++static lv_obj_t *mapPalette = nullptr;
++static lv_obj_t *paletteCells[2][PALETTE_SIZE];
++static lv_obj_t *paletteHeadings[2];
++static lv_obj_t *paletteKeys = nullptr;
++static uint16_t screenColors[PALETTE_SIZE]; // RGB565, the most common first
++static uint8_t screenPercent[PALETTE_SIZE];
++static int screenCount = 0;
++static MapTile::ColorKey shownKeys[PALETTE_SIZE]; // the right column: transparent, or switched off since it opened
++static int shownCount = 0;
++static int shownOrder[PALETTE_SIZE]; // the right column's rows: indexes in shownKeys
++static int shownMatch[PALETTE_SIZE]; // per row: the colour on the left it covers (index), -1 if none
++static int paletteColumn = 0, paletteRow = 0; // the selected cell
++
++static void rgb565To888(uint16_t px, uint8_t &r, uint8_t &g, uint8_t &b)
++{
++    r = ((px >> 8) & 0xF8) | (px >> 13);
++    g = ((px >> 3) & 0xFC) | ((px >> 9) & 0x03);
++    b = ((px << 3) & 0xF8) | ((px >> 2) & 0x07);
++}
++
++// the transparent colour (index in MapTile::overlayKeys) that is exactly key, -1 if it's not transparent now
++static int currentKey(const MapTile::ColorKey &key)
++{
++    const MapTile::ColorKeys &keys = MapTile::overlayKeys;
++    for (int i = 0; i < keys.count; i++)
++        if (keys.key[i].r == key.r && keys.key[i].g == key.g && keys.key[i].b == key.b)
++            return i;
++    return -1;
++}
++
++static int paletteRows(int column)
++{
++    return column == 0 ? screenCount : shownCount;
++}
++
++// a colour switched on joins the right column; when it's full, the first one switched off makes room
++static void rememberShown(const MapTile::ColorKey &key)
++{
++    for (int i = 0; i < shownCount; i++)
++        if (shownKeys[i].r == key.r && shownKeys[i].g == key.g && shownKeys[i].b == key.b) {
++            shownKeys[i].tolerance = key.tolerance;
++            return;
++        }
++    if (shownCount == PALETTE_SIZE) {
++        int off = 0;
++        while (off < shownCount && currentKey(shownKeys[off]) >= 0)
++            off++;
++        if (off == shownCount) // can't be: at most eight are transparent, and key wasn't one of them
++            return;
++        for (int i = off; i < shownCount - 1; i++)
++            shownKeys[i] = shownKeys[i + 1];
++        shownCount--;
++    }
++    shownKeys[shownCount++] = key;
++}
++
++// the right column's order: those covering a colour on the left first, in the left's order, then the others
++static void orderShown(void)
++{
++    int rank[PALETTE_SIZE];
++    for (int e = 0; e < shownCount; e++) {
++        rank[e] = PALETTE_SIZE + e;
++        for (int i = 0; i < screenCount; i++) {
++            uint8_t r, g, b;
++            rgb565To888(screenColors[i], r, g, b);
++            if (shownKeys[e].distance(r, g, b) <= shownKeys[e].tolerance) {
++                rank[e] = i;
++                break;
++            }
++        }
++    }
++    for (int row = 0; row < shownCount; row++) {
++        int pos = row;
++        while (pos > 0 && rank[shownOrder[pos - 1]] > rank[row]) {
++            shownOrder[pos] = shownOrder[pos - 1];
++            pos--;
++        }
++        shownOrder[pos] = row;
++    }
++    for (int row = 0; row < shownCount; row++)
++        shownMatch[row] = rank[shownOrder[row]] < PALETTE_SIZE ? rank[shownOrder[row]] : -1;
++}
++
++// the list's cells: [x] for a transparent colour, the selected cell framed; note: the keys line's text
++static void updateColorPalette(const char *note)
++{
++    orderShown();
++    for (int column = 0; column < 2; column++) {
++        for (int i = 0; i < PALETTE_SIZE; i++) {
++            lv_obj_t *cell = paletteCells[column][i];
++            lv_obj_set_hidden(cell, i >= paletteRows(column));
++            if (i >= paletteRows(column))
++                continue;
++            uint8_t r, g, b;
++            if (column == 0) {
++                rgb565To888(screenColors[i], r, g, b);
++                const bool on = MapTile::overlayKeys.find(r, g, b) >= 0;
++                lv_label_set_text_fmt(cell, "%s %d  #%02X%02X%02X %d%%", on ? "[x]" : "[  ]", i + 1, r, g, b,
++                                      (int)screenPercent[i]);
++            } else {
++                // with the number of the colour on the left it covers
++                const MapTile::ColorKey &key = shownKeys[shownOrder[i]];
++                r = key.r;
++                g = key.g;
++                b = key.b;
++                const char *on = currentKey(key) >= 0 ? "[x]" : "[  ]";
++                if (shownMatch[i] >= 0)
++                    lv_label_set_text_fmt(cell, "%s %d  #%02X%02X%02X", on, shownMatch[i] + 1, r, g, b);
++                else
++                    lv_label_set_text_fmt(cell, "%s -  #%02X%02X%02X", on, r, g, b);
++            }
++            setSwatch(cell, r, g, b);
++            const bool selected = column == paletteColumn && i == paletteRow;
++            lv_obj_set_style_outline_width(cell, selected ? 2 : 1, LV_PART_MAIN);
++            lv_obj_set_style_border_width(cell, selected ? 2 : 1, LV_PART_MAIN);
++        }
++    }
++    lv_label_set_text_fmt(paletteHeadings[1], _("Transparent (%d)"), MapTile::overlayKeys.count);
++    lv_label_set_text(paletteKeys, note ? note : _("WASD choose  Enter: on/off  C: clear  Del: close"));
++}
++
++bool TFTView_320x240::colorPaletteShown(void)
++{
++    return mapPalette && !lv_obj_is_hidden(mapPalette);
++}
++
++/**
++ * @brief P: lists the eight most common colours of the foreground map's tiles on the screen (schematic maps: land,
++ *        water, forest, ...) and next to them the transparent colours; W S (or the arrows) move up and down, A D
++ *        between the columns, Enter or T makes the colour transparent or opaque again (1-8: the most common ones),
++ *        C makes all opaque, O sets the halo (Shift+O or I its colour), Del, Esc or P closes the list
++ */
++void TFTView_320x240::openColorPalette(void)
++{
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    uint32_t counts[PALETTE_SIZE], total = 0;
++    screenCount = map->overlayTopColors(screenColors, counts, PALETTE_SIZE, total);
++    if (!screenCount || !total) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map here"));
++        flashMapNote(nullptr);
++        return;
++    }
++    for (int i = 0; i < screenCount; i++)
++        screenPercent[i] = (uint64_t)counts[i] * 100 / total;
++    shownCount = MapTile::overlayKeys.count;
++    for (int i = 0; i < shownCount; i++)
++        shownKeys[i] = MapTile::overlayKeys.key[i];
++
++    if (!mapPalette) {
++        // two columns of swatches, a heading over them and the keys under them, in the map's 187 pixels and its
++        // width less a margin of 8 on each side (the selected cell's frame sticks out 2)
++        const int32_t column = (lv_obj_get_width(objects.map_panel) - 2 * 8 - 2 * 3 - 4) / 2;
++        static int32_t columns[] = {0, 0, LV_GRID_TEMPLATE_LAST};
++        columns[0] = columns[1] = column;
++        static int32_t rows[PALETTE_SIZE + 3];
++        for (int i = 0; i < PALETTE_SIZE + 2; i++)
++            rows[i] = LV_GRID_CONTENT;
++        rows[PALETTE_SIZE + 2] = LV_GRID_TEMPLATE_LAST;
++        mapPalette = lv_obj_create(objects.map_panel);
++        lv_obj_remove_style_all(mapPalette);
++        lv_obj_set_size(mapPalette, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++        lv_obj_set_grid_dsc_array(mapPalette, columns, rows);
++        lv_obj_set_style_bg_color(mapPalette, lv_color_black(), LV_PART_MAIN);
++        lv_obj_set_style_bg_opa(mapPalette, 200, LV_PART_MAIN);
++        lv_obj_set_style_radius(mapPalette, 4, LV_PART_MAIN);
++        lv_obj_set_style_pad_all(mapPalette, 3, LV_PART_MAIN);
++        lv_obj_set_style_pad_row(mapPalette, 2, LV_PART_MAIN);
++        lv_obj_set_style_pad_column(mapPalette, 4, LV_PART_MAIN);
++        lv_obj_set_ignore_layout(mapPalette, true);
++        lv_obj_set_floating(mapPalette, true);
++        lv_obj_set_clickable(mapPalette, false);
++        lv_obj_set_scrollable(mapPalette, false);
++        lv_obj_align(mapPalette, LV_ALIGN_CENTER, 0, 0);
++        auto text = [](lv_obj_t *label) {
++            lv_obj_set_style_text_font(label, &ui_font_montserrat_12, LV_PART_MAIN);
++            lv_obj_set_style_text_color(label, lv_color_white(), LV_PART_MAIN);
++        };
++        for (int column = 0; column < 2; column++) {
++            paletteHeadings[column] = lv_label_create(mapPalette);
++            text(paletteHeadings[column]);
++            lv_obj_set_grid_cell(paletteHeadings[column], LV_GRID_ALIGN_START, column, 1, LV_GRID_ALIGN_CENTER, 0, 1);
++            for (int i = 0; i < PALETTE_SIZE; i++) {
++                lv_obj_t *cell = paletteCells[column][i] = colourSwatch(mapPalette);
++                lv_obj_set_style_text_align(cell, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
++                lv_obj_set_style_pad_ver(cell, 0, LV_PART_MAIN);
++                lv_obj_set_grid_cell(cell, LV_GRID_ALIGN_STRETCH, column, 1, LV_GRID_ALIGN_CENTER, i + 1, 1);
++            }
++        }
++        lv_label_set_text(paletteHeadings[0], _("On screen"));
++        paletteKeys = lv_label_create(mapPalette);
++        text(paletteKeys);
++        lv_obj_set_style_text_align(paletteKeys, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
++        lv_obj_set_grid_cell(paletteKeys, LV_GRID_ALIGN_STRETCH, 0, 2, LV_GRID_ALIGN_CENTER, PALETTE_SIZE + 1, 1);
++    }
++    lv_obj_set_hidden(objects.map_osd_panel, true); // the map menu would cover the map
++    lv_obj_set_hidden(mapOpacityLabel, true);
++    if (mapKeyRow)
++        lv_obj_set_hidden(mapKeyRow, true);
++    paletteColumn = 0;
++    paletteRow = 0;
++    updateColorPalette(nullptr);
++    lv_obj_set_hidden(mapPalette, false);
++    lv_obj_move_foreground(mapPalette);
++}
++
++bool TFTView_320x240::colorPaletteKey(uint32_t key)
++{
++    const int rows = paletteRows(paletteColumn);
++    switch (key) {
++    case 'w':
++    case 'W':
++    case 'k':
++    case 'K':
++    case LV_KEY_UP:
++    case LV_KEY_PREV:
++        if (rows)
++            paletteRow = (paletteRow + rows - 1) % rows;
++        updateColorPalette(nullptr);
++        break;
++    case 's':
++    case 'S':
++    case 'j':
++    case 'J':
++    case LV_KEY_DOWN:
++    case LV_KEY_NEXT:
++        if (rows)
++            paletteRow = (paletteRow + 1) % rows;
++        updateColorPalette(nullptr);
++        break;
++    case 'a':
++    case 'A':
++    case 'h':
++    case 'H':
++    case LV_KEY_LEFT:
++    case 'd':
++    case 'D':
++    case 'l':
++    case 'L':
++    case LV_KEY_RIGHT: {
++        // the other column, on the row nearest to this one (the right one can be empty)
++        const int other = 1 - paletteColumn;
++        if (paletteRows(other)) {
++            paletteColumn = other;
++            paletteRow = LV_MIN(paletteRow, paletteRows(other) - 1);
++        }
++        updateColorPalette(nullptr);
++        break;
++    }
++    case 't':
++    case 'T':
++    case ' ':
++    case LV_KEY_ENTER:
++    case '\r':
++        if (rows)
++            togglePaletteColor(paletteColumn, paletteRow);
++        break;
++    case 'o':
++        cycleTransparentHalo();
++        break;
++    case 'O':
++    case 'i':
++    case 'I':
++        cycleHaloColor();
++        break;
++    case 'c':
++    case 'C': {
++        MapTile::ColorKeys keys = MapTile::overlayKeys;
++        keys.count = 0;
++        map->setOverlayColorKeys(keys);
++        storeTransparent(keys);
++        updateColorPalette(_("Transparent colours cleared"));
++        lv_obj_move_foreground(mapPalette);
++        break;
++    }
++    case 'p':
++    case 'P':
++    case LV_KEY_ESC:
++    case LV_KEY_BACKSPACE:
++    case LV_KEY_DEL:
++        closeColorPalette();
++        break;
++    default:
++        if (key >= '1' && key < '1' + (uint32_t)screenCount) {
++            paletteColumn = 0;
++            paletteRow = key - '1';
++            togglePaletteColor(0, paletteRow);
++        }
++        break;
++    }
++    return true;
++}
++
++/**
++ * @brief switches the list's colour transparent or opaque again: left a colour on the screen (with its shades
++ *        within 8, as a schematic map draws an area in slightly different shades at other zoom levels), right a
++ *        transparent colour or one switched off since the list opened (with its own range); at most eight
++ */
++void TFTView_320x240::togglePaletteColor(int column, int row)
++{
++    MapTile::ColorKeys keys = MapTile::overlayKeys;
++    MapTile::ColorKey key;
++    int found;
++    if (column == 0) {
++        rgb565To888(screenColors[row], key.r, key.g, key.b);
++        key.tolerance = 8;
++        found = keys.find(key.r, key.g, key.b);
++    } else {
++        key = shownKeys[shownOrder[row]];
++        found = currentKey(key);
++    }
++    if (found >= 0) {
++        for (int i = found; i < keys.count - 1; i++)
++            keys.key[i] = keys.key[i + 1];
++        keys.count--;
++    } else if (keys.count >= MapTile::ColorKeys::MAX) {
++        static char full[48];
++        snprintf(full, sizeof(full), _("%d transparent already: remove one, or C"), MapTile::ColorKeys::MAX);
++        updateColorPalette(full);
++        return;
++    } else {
++        keys.key[keys.count++] = key;
++        rememberShown(key);
++    }
++    map->setOverlayColorKeys(keys);
++    storeTransparent(keys);
++    updateColorPalette(nullptr);
++    lv_obj_move_foreground(mapPalette);
++}
++
++// the halo's note: what O changes it to
++static const char *haloNote(int halo)
++{
++    return halo == 0 ? _("No halo around text and lines (O)")
++           : halo == 1 ? _("Halo around text and lines: 1 pixel (O)")
++                       : _("Halo around text and lines: 2 pixels (O)");
++}
++
++/**
++ * @brief O: the halo kept around the foreground's text and lines goes 1 pixel, 2 pixels, none
++ */
++void TFTView_320x240::cycleTransparentHalo(void)
++{
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    MapTile::ColorKeys keys = MapTile::overlayKeys;
++    keys.halo = (keys.halo + 1) % (MapTile::ColorKeys::MAX_HALO + 1);
++    if (colorPaletteShown()) {
++        map->setOverlayColorKeys(keys);
++        storeTransparent(keys);
++        updateColorPalette(haloNote(keys.halo));
++        lv_obj_move_foreground(mapPalette);
++    } else {
++        setHalo(map, keys, haloNote(keys.halo));
++    }
++}
++
++// the halo colour's note: what Shift+O or I changes it to
++static const char *haloColorNote(const MapTile::ColorKeys &keys)
++{
++    static const char *const names[MapTile::ColorKeys::HALO_COLORS] = {
++        "the map's own colours", "white", nullptr, nullptr, "yellow", "red", "cyan", "magenta", "orange"};
++    static char text[64];
++    if (keys.haloColor == MapTile::ColorKeys::HALO_PICKED)
++        snprintf(text, sizeof(text), _("Halo: #%02X%02X%02X (U: change it)"), keys.haloR, keys.haloG, keys.haloB);
++    else if (keys.haloColor == MapTile::ColorKeys::HALO_BLACK)
++        snprintf(text, sizeof(text), "%s", _("Halo: black (Shift+O)"));
++    else
++        snprintf(text, sizeof(text), _("Halo: %s (Shift+O)"), _(names[keys.haloColor < MapTile::ColorKeys::HALO_COLORS
++                                                                         ? keys.haloColor
++                                                                         : MapTile::ColorKeys::HALO_MAP]));
++    return text;
++}
++
++/**
++ * @brief Shift+O or I: the halo's colour goes the map's own, white, black, yellow, red, cyan, magenta, orange, the
++ *        picked one (set with U); with no halo it's set to 1 pixel, to show it
++ */
++void TFTView_320x240::cycleHaloColor(void)
++{
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    using K = MapTile::ColorKeys;
++    static const uint8_t cycle[] = {K::HALO_MAP,  K::HALO_WHITE,   K::HALO_BLACK,  K::HALO_YELLOW, K::HALO_RED,
++                                    K::HALO_CYAN, K::HALO_MAGENTA, K::HALO_ORANGE, K::HALO_PICKED};
++    constexpr int steps = sizeof(cycle) / sizeof(cycle[0]);
++    MapTile::ColorKeys keys = MapTile::overlayKeys;
++    int at = 0;
++    while (at < steps && cycle[at] != keys.haloColor)
++        at++;
++    keys.haloColor = cycle[(at + 1) % steps];
++    if (!keys.halo)
++        keys.halo = 1;
++    if (colorPaletteShown()) {
++        map->setOverlayColorKeys(keys);
++        storeTransparent(keys);
++        updateColorPalette(haloColorNote(keys));
++        lv_obj_move_foreground(mapPalette);
++    } else {
++        setHalo(map, keys, haloColorNote(keys));
++    }
++}
++
++void TFTView_320x240::closeColorPalette(void)
++{
++    if (mapPalette)
++        lv_obj_set_hidden(mapPalette, true);
++}
++
++// U's halo colour: a field of colours, the hue across and the lightness down (white at the top, the pure colour
++// in the middle, black at the bottom), a crosshair on the chosen one, a swatch of it and the keys
++static constexpr int32_t FIELD_W = 240, FIELD_H = 101; // odd: the middle row is the pure colours
++static lv_obj_t *mapHaloEditor = nullptr;
++static lv_obj_t *haloField = nullptr;
++static lv_obj_t *haloCursor = nullptr;
++static lv_obj_t *haloEditorSwatch = nullptr;
++static int32_t haloX = 0, haloY = 0; // the crosshair in the field
++
++// the field's colour at x/y: hue x * 360 / FIELD_W, saturation 1, lightness 1 at the top to 0 at the bottom
++static void fieldColour(int32_t x, int32_t y, uint8_t &r, uint8_t &g, uint8_t &b)
++{
++    const float h = x * 6.0f / FIELD_W, l = 1.0f - (float)y / (FIELD_H - 1);
++    const float c = (1.0f - fabsf(2.0f * l - 1.0f)), m = l - c / 2;
++    const float x2 = c * (1.0f - fabsf(fmodf(h, 2.0f) - 1.0f));
++    float rf = 0, gf = 0, bf = 0;
++    switch ((int)h % 6) {
++    case 0:
++        rf = c, gf = x2;
++        break;
++    case 1:
++        rf = x2, gf = c;
++        break;
++    case 2:
++        gf = c, bf = x2;
++        break;
++    case 3:
++        gf = x2, bf = c;
++        break;
++    case 4:
++        rf = x2, bf = c;
++        break;
++    default:
++        rf = c, bf = x2;
++        break;
++    }
++    r = (uint8_t)LV_CLAMP(0, (int)lroundf((rf + m) * 255), 255);
++    g = (uint8_t)LV_CLAMP(0, (int)lroundf((gf + m) * 255), 255);
++    b = (uint8_t)LV_CLAMP(0, (int)lroundf((bf + m) * 255), 255);
++}
++
++// the field's place of a colour: its hue across and its lightness down
++static void fieldPlace(uint8_t r, uint8_t g, uint8_t b, int32_t &x, int32_t &y)
++{
++    const int mx = LV_MAX(LV_MAX(r, g), b), mn = LV_MIN(LV_MIN(r, g), b), d = mx - mn;
++    float h = 0;
++    if (d) {
++        if (mx == r)
++            h = fmodf((float)(g - b) / d + 6.0f, 6.0f);
++        else if (mx == g)
++            h = (float)(b - r) / d + 2.0f;
++        else
++            h = (float)(r - g) / d + 4.0f;
++    }
++    x = LV_CLAMP(0, (int32_t)(h * FIELD_W / 6.0f), FIELD_W - 1);
++    y = LV_CLAMP(0, (int32_t)lroundf((1.0f - (mx + mn) / 510.0f) * (FIELD_H - 1)), FIELD_H - 1);
++}
++
++static const lv_image_dsc_t *fieldImage(void)
++{
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    uint16_t *pixels = (uint16_t *)lv_malloc(FIELD_W * FIELD_H * 2);
++    if (!pixels)
++        return nullptr;
++    for (int32_t y = 0; y < FIELD_H; y++) {
++        for (int32_t x = 0; x < FIELD_W; x++) {
++            uint8_t r, g, b;
++            fieldColour(x, y, r, g, b);
++            pixels[y * FIELD_W + x] = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565;
++    dsc.header.w = FIELD_W;
++    dsc.header.h = FIELD_H;
++    dsc.header.stride = FIELD_W * 2;
++    dsc.data_size = FIELD_W * FIELD_H * 2;
++    dsc.data = (const uint8_t *)pixels;
++    return &dsc;
++}
++
++static void updateHaloEditor(void)
++{
++    uint8_t r, g, b;
++    fieldColour(haloX, haloY, r, g, b);
++    lv_obj_set_pos(haloCursor, haloX - 4, haloY - 4);
++    lv_label_set_text_fmt(haloEditorSwatch, "#%02X%02X%02X", r, g, b);
++    setSwatch(haloEditorSwatch, r, g, b);
++}
++
++bool TFTView_320x240::haloEditorShown(void)
++{
++    return mapHaloEditor && !lv_obj_is_hidden(mapHaloEditor);
++}
++
++/**
++ * @brief U: chooses the halo's own colour in a field of colours, starting on the halo's colour now; W A S D (and
++ *        H J K L) move the crosshair 6 pixels (with Shift 1, the arrows 1 too), Enter makes the halo that colour,
++ *        Del, Esc or U cancels
++ */
++void TFTView_320x240::openHaloEditor(void)
++{
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    const lv_image_dsc_t *field = fieldImage();
++    if (!field)
++        return;
++    const MapTile::ColorKeys &keys = MapTile::overlayKeys;
++    uint8_t r, g, b;
++    if (!keys.haloRGB(r, g, b)) {
++        r = keys.haloR;
++        g = keys.haloG;
++        b = keys.haloB;
++    }
++    fieldPlace(r, g, b, haloX, haloY);
++    if (!mapHaloEditor) {
++        mapHaloEditor = lv_obj_create(objects.map_panel);
++        lv_obj_remove_style_all(mapHaloEditor);
++        lv_obj_set_size(mapHaloEditor, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++        lv_obj_set_flex_flow(mapHaloEditor, LV_FLEX_FLOW_COLUMN);
++        lv_obj_set_flex_align(mapHaloEditor, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++        lv_obj_set_style_bg_color(mapHaloEditor, lv_color_black(), LV_PART_MAIN);
++        lv_obj_set_style_bg_opa(mapHaloEditor, 200, LV_PART_MAIN);
++        lv_obj_set_style_radius(mapHaloEditor, 4, LV_PART_MAIN);
++        lv_obj_set_style_pad_all(mapHaloEditor, 6, LV_PART_MAIN);
++        lv_obj_set_style_pad_row(mapHaloEditor, 4, LV_PART_MAIN);
++        lv_obj_set_ignore_layout(mapHaloEditor, true);
++        lv_obj_set_floating(mapHaloEditor, true);
++        lv_obj_set_clickable(mapHaloEditor, false);
++        lv_obj_set_scrollable(mapHaloEditor, false);
++        lv_obj_align(mapHaloEditor, LV_ALIGN_CENTER, 0, 0);
++        auto text = [](lv_obj_t *label) {
++            lv_obj_set_style_text_font(label, &ui_font_montserrat_12, LV_PART_MAIN);
++            lv_obj_set_style_text_color(label, lv_color_white(), LV_PART_MAIN);
++            lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
++        };
++        lv_obj_t *title = lv_label_create(mapHaloEditor);
++        text(title);
++        lv_label_set_text(title, _("Halo colour"));
++        haloField = lv_image_create(mapHaloEditor);
++        lv_image_set_src(haloField, field);
++        lv_obj_set_overflow_visible(haloField, true);
++        lv_obj_set_clickable(haloField, false);
++        lv_obj_set_click_focusable(haloField, false);
++        // the crosshair: a small square, black and white so it shows on every colour
++        haloCursor = lv_obj_create(haloField);
++        lv_obj_remove_style_all(haloCursor);
++        lv_obj_set_size(haloCursor, 9, 9);
++        lv_obj_set_style_border_color(haloCursor, lv_color_black(), LV_PART_MAIN);
++        lv_obj_set_style_border_width(haloCursor, 1, LV_PART_MAIN);
++        lv_obj_set_style_outline_color(haloCursor, lv_color_white(), LV_PART_MAIN);
++        lv_obj_set_style_outline_width(haloCursor, 1, LV_PART_MAIN);
++        lv_obj_set_ignore_layout(haloCursor, true);
++        lv_obj_set_floating(haloCursor, true);
++        lv_obj_set_clickable(haloCursor, false);
++        lv_obj_set_scrollable(haloCursor, false);
++        haloEditorSwatch = colourSwatch(mapHaloEditor);
++        lv_obj_set_width(haloEditorSwatch, 120);
++        lv_obj_t *keysLine = lv_label_create(mapHaloEditor);
++        text(keysLine);
++        lv_label_set_text(keysLine, _("WASD: move (Shift: 1 px)  Enter: use it  Del: cancel"));
++    }
++    lv_obj_set_hidden(objects.map_osd_panel, true); // the map menu would cover the map
++    lv_obj_set_hidden(mapOpacityLabel, true);
++    if (mapKeyRow)
++        lv_obj_set_hidden(mapKeyRow, true);
++    updateHaloEditor();
++    lv_obj_set_hidden(mapHaloEditor, false);
++    lv_obj_move_foreground(mapHaloEditor);
++}
++
++bool TFTView_320x240::haloEditorKey(uint32_t key)
++{
++    int32_t dx = 0, dy = 0;
++    switch (key) {
++    case 'w':
++    case 'k':
++        dy = -6;
++        break;
++    case 's':
++    case 'j':
++        dy = 6;
++        break;
++    case 'a':
++    case 'h':
++        dx = -6;
++        break;
++    case 'd':
++    case 'l':
++        dx = 6;
++        break;
++    case 'W':
++    case 'K':
++    case LV_KEY_UP:
++        dy = -1;
++        break;
++    case 'S':
++    case 'J':
++    case LV_KEY_DOWN:
++        dy = 1;
++        break;
++    case 'A':
++    case 'H':
++    case LV_KEY_LEFT:
++        dx = -1;
++        break;
++    case 'D':
++    case 'L':
++    case LV_KEY_RIGHT:
++        dx = 1;
+         break;
++    case 't':
++    case 'T':
++    case ' ':
++    case LV_KEY_ENTER:
++    case '\r': {
++        MapTile::ColorKeys keys = MapTile::overlayKeys;
++        keys.haloColor = MapTile::ColorKeys::HALO_PICKED;
++        fieldColour(haloX, haloY, keys.haloR, keys.haloG, keys.haloB);
++        if (!keys.halo)
++            keys.halo = 1;
++        closeHaloEditor();
++        setHalo(map, keys, haloColorNote(keys));
++        return true;
+     }
++    case 'u':
++    case 'U':
++    case LV_KEY_ESC:
++    case LV_KEY_BACKSPACE:
++    case LV_KEY_DEL:
++        closeHaloEditor();
++        return true;
+     default:
+-        if (key >= '0' && key <= '9' && pinKeys < maxPinLength) {
+-            pinEntered[pinKeys++] = key;
+-            showPinDigits(pinKeys);
+-        }
+-        break;
++        return true;
+     }
++    // the hue goes round, the lightness stops at white and black
++    haloX = (haloX + dx + FIELD_W) % FIELD_W;
++    haloY = LV_CLAMP(0, haloY + dy, FIELD_H - 1);
++    updateHaloEditor();
++    return true;
+ }
+ 
+-void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
++void TFTView_320x240::closeHaloEditor(void)
+ {
+-    lv_event_code_t event_code = lv_event_get_code(e);
+-    if (event_code == LV_EVENT_CLICKED) {
+-        lv_obj_remove_state(objects.settings_backup_checkbox, LV_STATE_CHECKED);
+-        lv_obj_remove_state(objects.settings_restore_checkbox, LV_STATE_CHECKED);
+-        lv_obj_add_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
+-    }
++    if (mapHaloEditor)
++        lv_obj_set_hidden(mapHaloEditor, true);
+ }
+ 
+-void TFTView_320x240::ui_event_zoomSlider(lv_event_t *e)
+-{
+-    THIS->map->setZoom(lv_slider_get_value(objects.zoom_slider));
+-    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
+-}
++// T's colour picker: a pipette whose tip (the bottom left pixel, PICKER_HOT_X/Y with the halo) is the picked
++// pixel; '#' is black, '.' the white glass; drawn with a white halo so it shows on dark maps too
++static const char *const pickerArt[] = {
++    "            ##  ", "           #### ", "          ######", "          ######",
++    "        # ##### ", "        ## ###  ", "       #.##     ", "      #...##    ",
++    "     #...#      ", "    #...#       ", "   #...#        ", "  #...#         ",
++    " #...#          ", "#...#           ", "##.#            ", "###             ",
++};
++static constexpr int32_t PICKER_SIZE = 18, PICKER_HOT_X = 1, PICKER_HOT_Y = 16;
++static lv_obj_t *mapPicker = nullptr;       // the colour picker over the map
++static lv_obj_t *mapPickerSwatch = nullptr; // the foreground's colour under its tip
++static int32_t pickX = -1, pickY = -1;      // the picked pixel in the map panel (kept for the next T)
+ 
+-void TFTView_320x240::ui_event_zoomIn(lv_event_t *e)
++static const lv_image_dsc_t *pickerImage(void)
+ {
+-    THIS->map->setZoom(MapTileSettings::getZoomLevel() + 1);
+-    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
++    static uint32_t pixels[PICKER_SIZE * PICKER_SIZE]; // ARGB8888
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    auto art = [](int32_t x, int32_t y) -> char {
++        return x < 1 || y < 1 || x > 16 || y > 16 ? ' ' : pickerArt[y - 1][x - 1];
++    };
++    for (int32_t y = 0; y < PICKER_SIZE; y++) {
++        for (int32_t x = 0; x < PICKER_SIZE; x++) {
++            bool halo = false;
++            for (int32_t dy = -1; dy <= 1; dy++)
++                for (int32_t dx = -1; dx <= 1; dx++)
++                    halo |= art(x + dx, y + dy) != ' ';
++            const char c = art(x, y);
++            pixels[y * PICKER_SIZE + x] = c == '#' ? 0xFF000000 : c == '.' || halo ? 0xFFFFFFFF : 0;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_ARGB8888;
++    dsc.header.w = PICKER_SIZE;
++    dsc.header.h = PICKER_SIZE;
++    dsc.header.stride = PICKER_SIZE * 4;
++    dsc.data_size = sizeof(pixels);
++    dsc.data = (const uint8_t *)pixels;
++    return &dsc;
+ }
+ 
+-void TFTView_320x240::ui_event_zoomOut(lv_event_t *e)
++bool TFTView_320x240::colorPicking(void)
+ {
+-    THIS->map->setZoom(MapTileSettings::getZoomLevel() - 1);
+-    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
++    return mapPicker && !lv_obj_is_hidden(mapPicker);
+ }
+ 
+ /**
+- * Two-finger pinch/spread: one zoom level per PINCH_ZOOM_STEP change of the finger distance
++ * @brief T: shows the colour picker over the map, where it was last (first in the middle); the letter keys move
++ *        it, T or Enter adds the foreground's colour under its tip to the transparent ones (or removes it), C clears
++ *        them, Del cancels
+  */
+-void TFTView_320x240::ui_event_mapPinch(lv_event_t *e)
++void TFTView_320x240::startColorPick(void)
+ {
+-#if LV_USE_GESTURE_RECOGNITION
+-    static int applied = 0; // levels already zoomed during the ongoing pinch
+-    lv_indev_gesture_state_t state = lv_event_get_gesture_state(e, LV_INDEV_GESTURE_PINCH);
+-    float scale = lv_event_get_pinch_scale(e);
+-    if (!THIS->map || scale <= 0.0f)
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
+         return;
++    }
++    if (!mapPicker) {
++        lv_obj_t *parent = objects.map_panel;
++        mapPicker = lv_image_create(parent);
++        lv_image_set_src(mapPicker, pickerImage());
++        mapPickerSwatch = colourSwatch(parent);
++        for (lv_obj_t *obj : {mapPicker, mapPickerSwatch}) {
++            lv_obj_set_ignore_layout(obj, true);
++            lv_obj_set_floating(obj, true);
++            lv_obj_set_clickable(obj, false);
++            lv_obj_set_click_focusable(obj, false);
++        }
++    }
++    const int32_t w = lv_obj_get_width(objects.raw_map_panel), h = lv_obj_get_height(objects.raw_map_panel);
++    if (pickX < 0 || pickY < 0 || pickX >= w || pickY >= h) {
++        pickX = w / 2;
++        pickY = h / 2;
++    }
++    lv_obj_set_hidden(objects.map_osd_panel, true); // the map menu would cover the map
++    if (mapKeyRow)
++        lv_obj_set_hidden(mapKeyRow, true);
++    for (lv_obj_t *obj : {mapPicker, mapPickerSwatch}) {
++        lv_obj_set_hidden(obj, false);
++        lv_obj_move_foreground(obj);
++    }
++    moveColorPick(0, 0);
+ 
+-    int levels = (int)floorf(fabsf(logf(scale)) / logf(PINCH_ZOOM_STEP));
+-    if (scale < 1.0f)
+-        levels = -levels;
++    // the keys, at the bottom of the map until the picker is closed
++    lv_label_set_text(mapOpacityLabel, _("Move: WASD or HJKL, with Shift 6 pixels\nT or Enter: transparent on/off  C: clear "
++                                         "all  Del: cancel"));
++    lv_obj_set_style_text_font(mapOpacityLabel, &ui_font_montserrat_12, LV_PART_MAIN);
++    lv_obj_set_style_border_width(mapOpacityLabel, 0, LV_PART_MAIN);
++    lv_obj_align(mapOpacityLabel, LV_ALIGN_BOTTOM_MID, 0, -2);
++    lv_obj_set_hidden(mapOpacityLabel, false);
++    lv_obj_move_foreground(mapOpacityLabel);
++    if (mapOpacityTimer)
++        lv_timer_pause(mapOpacityTimer);
++}
+ 
+-    bool ended = state == LV_INDEV_GESTURE_STATE_ENDED;
+-#ifdef DEBUG_TOUCH_GESTURE
+-    ILOG_DEBUG("mapPinch state=%d scale=%.2f levels=%d applied=%d zoom=%d redrawComplete=%d", state, scale, levels, applied,
+-               MapTileSettings::getZoomLevel(), THIS->map->redrawComplete());
+-#endif
+-    if (levels != applied && (ended || THIS->map->redrawComplete())) {
+-        THIS->map->setZoom(MapTileSettings::getZoomLevel() + levels - applied);
+-        THIS->updateLocationMap(THIS->map->getObjectsOnMap());
+-        applied = levels;
++/**
++ * @brief the colour picker's keys: W A S D and H J K L move it 1 pixel (with Shift 6, the arrows 1 too),
++ *        T or Enter picks, C clears the transparent colours, Del or Esc cancels; other keys do nothing while it's
++ *        shown
++ */
++bool TFTView_320x240::colorPickKey(uint32_t key)
++{
++    switch (key) {
++    case 'w':
++    case 'k':
++    case LV_KEY_UP:
++        moveColorPick(0, -1);
++        break;
++    case 's':
++    case 'j':
++    case LV_KEY_DOWN:
++        moveColorPick(0, 1);
++        break;
++    case 'a':
++    case 'h':
++    case LV_KEY_LEFT:
++        moveColorPick(-1, 0);
++        break;
++    case 'd':
++    case 'l':
++    case LV_KEY_RIGHT:
++        moveColorPick(1, 0);
++        break;
++    case 'W':
++    case 'K':
++        moveColorPick(0, -6);
++        break;
++    case 'S':
++    case 'J':
++        moveColorPick(0, 6);
++        break;
++    case 'A':
++    case 'H':
++        moveColorPick(-6, 0);
++        break;
++    case 'D':
++    case 'L':
++        moveColorPick(6, 0);
++        break;
++    case 't':
++    case 'T':
++    case LV_KEY_ENTER:
++    case '\r':
++        endColorPick(true);
++        break;
++    case 'c':
++    case 'C':
++        endColorPick(false);
++        setTransparent(map, MapTile::ColorKeys(), _("Transparent colours cleared"));
++        break;
++    case LV_KEY_ESC:
++    case LV_KEY_BACKSPACE:
++    case LV_KEY_DEL:
++        endColorPick(false);
++        break;
++    default:
++        break;
+     }
+-    if (ended) {
+-        applied = 0;
+-        // swallow the click the release would otherwise send to the first finger's object
+-        lv_indev_reset((lv_indev_t *)lv_event_get_param(e), NULL);
++    return true;
++}
++
++/**
++ * @brief moves the colour picker by dx/dy pixels (kept on the map) and shows the foreground's colour under its tip
++ */
++void TFTView_320x240::moveColorPick(int32_t dx, int32_t dy)
++{
++    const int32_t w = lv_obj_get_width(objects.raw_map_panel), h = lv_obj_get_height(objects.raw_map_panel);
++    pickX = LV_CLAMP(0, pickX + dx, w - 1);
++    pickY = LV_CLAMP(0, pickY + dy, h - 1);
++
++    // the colour, and what T does with it: remove it (already transparent) or nothing (three colours already)
++    uint8_t r, g, b;
++    if (map && map->overlayColorAt(pickX, pickY, r, g, b)) {
++        const MapTile::ColorKeys &keys = MapTile::overlayKeys;
++        if (keys.find(r, g, b) >= 0)
++            lv_label_set_text_fmt(mapPickerSwatch, _("#%02X%02X%02X\nT: remove"), r, g, b);
++        else if (keys.count >= MapTile::ColorKeys::MAX)
++            lv_label_set_text_fmt(mapPickerSwatch, _("#%02X%02X%02X\nmax %d"), r, g, b, MapTile::ColorKeys::MAX);
++        else
++            lv_label_set_text_fmt(mapPickerSwatch, "#%02X%02X%02X", r, g, b);
++        setSwatch(mapPickerSwatch, r, g, b);
++    } else {
++        lv_label_set_text(mapPickerSwatch, _("no foreground"));
++        lv_obj_set_style_bg_color(mapPickerSwatch, lv_color_hex(0x808080), LV_PART_MAIN);
++        lv_obj_set_style_text_color(mapPickerSwatch, lv_color_white(), LV_PART_MAIN);
+     }
+-#endif
++
++    // the picker's tip on the pixel, the swatch beside it (to the left near the right edge, below near the top)
++    lv_area_t raw, parent;
++    lv_obj_get_coords(objects.raw_map_panel, &raw);
++    lv_obj_get_content_coords(objects.map_panel, &parent);
++    const int32_t x = raw.x1 - parent.x1 + pickX, y = raw.y1 - parent.y1 + pickY;
++    lv_obj_set_pos(mapPicker, x - PICKER_HOT_X, y - PICKER_HOT_Y);
++    lv_obj_update_layout(mapPickerSwatch);
++    const int32_t sw = lv_obj_get_width(mapPickerSwatch), sh = lv_obj_get_height(mapPickerSwatch);
++    const int32_t sx = pickX + PICKER_SIZE + 2 + sw <= w ? x + PICKER_SIZE + 2 : x - sw - 6;
++    const int32_t sy = pickY - PICKER_SIZE - sh >= 0 ? y - PICKER_SIZE - sh : y + 6;
++    lv_obj_set_pos(mapPickerSwatch, sx, sy);
+ }
+ 
+-void TFTView_320x240::ui_event_lockGps(lv_event_t *e)
++/**
++ * @brief closes the colour picker; pick: its pixel's colour is added to the transparent ones (or removed)
++ */
++void TFTView_320x240::endColorPick(bool pick)
+ {
+-    bool gpsLocked = lv_obj_has_state(objects.gps_lock_button, LV_STATE_CHECKED);
+-    THIS->map->setLocked(gpsLocked);
+-    THIS->db.uiConfig.map_data.follow_gps = gpsLocked;
+-    THIS->controller->storeUIConfig(THIS->db.uiConfig);
++    if (mapPicker) {
++        lv_obj_set_hidden(mapPicker, true);
++        lv_obj_set_hidden(mapPickerSwatch, true);
++    }
++    if (mapKeyRow)
++        lv_obj_set_hidden(mapKeyRow, true);
++    lv_obj_set_hidden(mapOpacityLabel, true);
++    lv_obj_remove_local_style_prop(mapOpacityLabel, LV_STYLE_TEXT_FONT, LV_PART_MAIN);
++    if (pick)
++        pickTransparentColor(pickX, pickY);
+ }
+ 
+-void TFTView_320x240::ui_event_mapBrightnessSlider(lv_event_t *e)
++/**
++ * @brief adds the foreground map's colour at px/py in the map to the transparent ones (at most eight); when it's
++ *        already transparent, that transparent colour is removed
++ */
++void TFTView_320x240::pickTransparentColor(int32_t px, int32_t py)
+ {
+-    uint32_t br = lv_slider_get_value(objects.map_brightness_slider);
+-    lv_obj_set_style_bg_color(objects.map_panel, lv_color_make(br, br, br), LV_PART_MAIN);
+-    lv_obj_set_style_bg_color(objects.raw_map_panel, lv_color_make(br, br, br), LV_PART_MAIN);
++    MapTile::ColorKeys keys = MapTile::overlayKeys;
++    uint8_t r, g, b;
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    if (!map->overlayColorAt(px, py, r, g, b)) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map here"));
++        flashMapNote(nullptr);
++        return;
++    }
++    const int found = keys.find(r, g, b);
++    if (found >= 0) {
++        for (int i = found; i < keys.count - 1; i++)
++            keys.key[i] = keys.key[i + 1];
++        keys.count--;
++        setTransparent(map, keys, keys.count ? _("Transparent colour removed") : _("No transparent colours"));
++    } else if (keys.count >= MapTile::ColorKeys::MAX) {
++        lv_label_set_text_fmt(mapOpacityLabel, _("%d transparent colours already:\npick one of them to remove it"),
++                              MapTile::ColorKeys::MAX);
++        flashMapNote(&keys);
++    } else {
++        keys.key[keys.count++] = {r, g, b, 0}; // that colour only (R widens it)
++        char text[48];
++        snprintf(text, sizeof(text), _("Transparent colour %d of %d"), keys.count, MapTile::ColorKeys::MAX);
++        setTransparent(map, keys, text);
++    }
+ }
+ 
+-void TFTView_320x240::ui_event_mapContrastSlider(lv_event_t *e)
++/**
++ * @brief widens (or narrows) by step how far (0-200 per 8-bit channel) a foreground colour may be from the newest
++ *        transparent colour
++ */
++void TFTView_320x240::setTransparentRange(int32_t step)
+ {
+-    uint32_t ct = lv_slider_get_value(objects.map_contrast_slider);
+-    lv_obj_set_style_opa(objects.raw_map_panel, ct, LV_PART_MAIN);
++    MapTile::ColorKeys keys = MapTile::overlayKeys;
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    if (!keys.count) {
++        lv_label_set_text(mapOpacityLabel, _("No transparent colour (T)"));
++        flashMapNote(nullptr);
++        return;
++    }
++    MapTile::ColorKey &key = keys.key[keys.count - 1];
++    key.tolerance = LV_CLAMP(0, key.tolerance + step, 200);
++    char text[48];
++    snprintf(text, sizeof(text), _("Newest colour: range %d"), (int)key.tolerance);
++    setTransparent(map, keys, text);
++}
++
++void TFTView_320x240::ui_event_map_foreground_dropdown(lv_event_t *e)
++{
++    char style[MapTileSettings::TILE_STYLE_SIZE];
++    lv_dropdown_get_selected_str(mapForegroundDropdown, style, sizeof(style));
++    THIS->setForegroundMap(lv_dropdown_get_selected(mapForegroundDropdown) == 0 ? "" : style, true);
++    lv_obj_set_hidden(objects.map_osd_panel, true);
+ }
+ 
+ void TFTView_320x240::ui_event_map_style_dropdown(lv_event_t *e)
+@@ -19534,6 +20983,12 @@ void TFTView_320x240::ui_event_mapNodeButton(lv_event_t *e)
+ 
+ void TFTView_320x240::showUrlInputArea(bool show)
+ {
++    // tiles are only downloaded from the URL template over WiFi, so without it the field has no use
++    if (!db.config.network.wifi_enabled) {
++        lv_obj_set_hidden(objects.map_url_panel, true);
++        lv_obj_set_hidden(objects.map_url_dropdown, true);
++        return;
++    }
+     if (show) {
+         lv_obj_set_hidden(objects.map_url_panel, false);
+         lv_obj_set_hidden(objects.map_url_dropdown, true);
+@@ -19751,7 +21206,10 @@ void TFTView_320x240::ui_event_navHome(lv_event_t *e)
+             if (position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_NOT_PRESENT) {
+                 // grey out text to indicate it's a fixed position vs. actual GPS position
+                 Themes::recolorText(objects.home_location_label, false);
+-                THIS->controller->sendConfig(meshtastic_Position{.latitude_i = ilat,
++                // the coordinates are optional fields: without has_ they don't arrive
++                THIS->controller->sendConfig(meshtastic_Position{.has_latitude_i = true,
++                                                                 .latitude_i = ilat,
++                                                                 .has_longitude_i = true,
+                                                                  .longitude_i = ilon,
+                                                                  .time = uint32_t(VALID_TIME(THIS->actTime) ? THIS->actTime : 0),
+                                                                  .location_source = meshtastic_Position_LocSource_LOC_MANUAL});
+@@ -19760,7 +21218,329 @@ void TFTView_320x240::ui_event_navHome(lv_event_t *e)
+     }
+ }
+ 
++// pin drop for the fixed position: a pin button at the top left of the map puts a pin in its middle; the
++// map moves under the pin (a tap centers the map on the spot tapped, swipes, zoom, the arrows or the
++// trackball) and Set makes the pin the fixed position, turning fixed position on; Off turns it off
++
++static struct {
++    bool on;
++    lv_obj_t *button, *bar, *label, *set, *off, *cancel;
++} mapPin;
++
++// the pin, in a 24 x 24 design: a round head with a hole, on a point at the bottom middle
++static bool mapPinShape(float x, float y)
++{
++    float r = std::hypot(x - 12, y - 9);
++    if (r < 7.5f)
++        return r > 2.8f;
++    return y > 9 && y < 23 && std::fabs(x - 12) < (23 - y) * 0.48f;
++}
++
++// the pin button's icon, white (recolored by the map button style), 24 x 24 with 4x4 supersampling
++static const lv_image_dsc_t *mapPinIcon(void)
++{
++    constexpr int size = 24;
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    uint8_t *data = (uint8_t *)lv_malloc(size * size * 3);
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0;
++            for (int sy = 0; sy < 4; sy++)
++                for (int sx = 0; sx < 4; sx++)
++                    inside += mapPinShape(x + (sx + 0.5f) / 4, y + (sy + 0.5f) / 4);
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = inside * 255 / 16;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = size;
++    dsc.header.h = size;
++    dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
++    dsc.data = data;
++    return &dsc;
++}
++
++// draws the pin, its point on the middle of the map, with a small cross under it
++static void mapPinDraw(lv_event_t *e)
++{
++    if (!mapPin.on)
++        return;
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(lv_event_get_target_obj(e), &area);
++    int32_t cx = area.x1 + lv_area_get_width(&area) / 2, cy = area.y1 + lv_area_get_height(&area) / 2;
++
++    lv_draw_line_dsc_t line;
++    lv_draw_line_dsc_init(&line);
++    line.width = 2;
++    line.color = lv_color_hex(0xff202020);
++    line.p1 = {(lv_value_precise_t)(cx - 8), (lv_value_precise_t)cy};
++    line.p2 = {(lv_value_precise_t)(cx + 8), (lv_value_precise_t)cy};
++    lv_draw_line(layer, &line);
++    line.p1 = {(lv_value_precise_t)cx, (lv_value_precise_t)(cy - 2)};
++    line.p2 = {(lv_value_precise_t)cx, (lv_value_precise_t)(cy + 8)};
++    lv_draw_line(layer, &line);
++
++    // the point, then the head with a white hole, 30 high
++    lv_draw_triangle_dsc_t point;
++    lv_draw_triangle_dsc_init(&point);
++    point.color = lv_color_hex(0xffd32f2f);
++    point.p[0] = {(lv_value_precise_t)cx, (lv_value_precise_t)cy};
++    point.p[1] = {(lv_value_precise_t)(cx - 8), (lv_value_precise_t)(cy - 17)};
++    point.p[2] = {(lv_value_precise_t)(cx + 8), (lv_value_precise_t)(cy - 17)};
++    lv_draw_triangle(layer, &point);
++    lv_draw_rect_dsc_t head;
++    lv_draw_rect_dsc_init(&head);
++    head.radius = LV_RADIUS_CIRCLE;
++    head.bg_color = lv_color_hex(0xffd32f2f);
++    head.border_width = 1;
++    head.border_color = lv_color_hex(0xff8e1b1b);
++    lv_area_t h = {cx - 10, cy - 30, cx + 10, cy - 10};
++    lv_draw_rect(layer, &head, &h);
++    head.bg_color = lv_color_hex(0xffffffff);
++    head.border_width = 0;
++    lv_area_t hole = {cx - 4, cy - 24, cx + 4, cy - 16};
++    lv_draw_rect(layer, &head, &hole);
++}
++
++// the buttons of pin mode: Set and Cancel, and between them Off when the position is fixed
++void TFTView_320x240::updateMapPinButton(void)
++{
++    if (!mapPin.button)
++        return;
++    if (db.config.position.fixed_position) {
++        lv_obj_set_hidden(mapPin.off, false);
++        lv_obj_set_width(mapPin.set, 52);
++        lv_obj_set_x(mapPin.cancel, 108);
++        lv_obj_set_width(mapPin.cancel, 60);
++    } else {
++        lv_obj_set_hidden(mapPin.off, true);
++        lv_obj_set_width(mapPin.set, 82);
++        lv_obj_set_x(mapPin.cancel, 86);
++        lv_obj_set_width(mapPin.cancel, 82);
++    }
++}
++
++// the pin's place: the middle of the map
++void TFTView_320x240::updateMapPinLabel(void)
++{
++    if (!mapPin.on)
++        return;
++    float lat, lon;
++    map->getScrolledLocation(lat, lon);
++    char buf[48];
++    snprintf(buf, sizeof(buf), "%.5f  %.5f", lat, lon); // lv_snprintf has no floats
++    lv_label_set_text(mapPin.label, buf);
++}
++
++/**
++ * @brief pin mode on: the map unlocked from the GPS and centered on our position, the pin in the middle,
++ *        the bar with the pin's place, Set and Cancel; off: back as before
++ */
++void TFTView_320x240::setMapPinMode(bool on)
++{
++    mapPin.on = on;
++    if (on) {
++        lv_obj_set_state(objects.gps_lock_button, LV_STATE_CHECKED, false);
++        map->setLocked(false);
++        if (hasPosition)
++            map->setScrolledPosition(myLatitude * 1e-7f, myLongitude * 1e-7f);
++        else if (db.uiConfig.map_data.has_home)
++            map->setScrolledPosition(db.uiConfig.map_data.home.latitude * 1e-7f, db.uiConfig.map_data.home.longitude * 1e-7f);
++        updateLocationMap(map->getObjectsOnMap());
++        lv_obj_set_clickable(objects.raw_map_panel, true);
++        lv_obj_set_gesture_bubble(objects.raw_map_panel, true);
++        lv_obj_set_hidden(mapPin.bar, false);
++        lv_obj_move_foreground(mapPin.bar);
++        lv_obj_set_hidden(objects.map_location_label, true);
++        updateMapPinLabel();
++        lv_group_focus_obj(mapPin.set);
++    } else {
++        lv_obj_set_clickable(objects.raw_map_panel, false);
++        lv_obj_set_gesture_bubble(objects.raw_map_panel, false);
++        lv_obj_set_hidden(mapPin.bar, true);
++        lv_obj_set_hidden(objects.map_location_label, false);
++        lv_group_focus_obj(mapPin.button);
++    }
++    lv_obj_invalidate(objects.raw_map_panel);
++}
++
++/**
++ * @brief makes the pin the fixed position: sent to the radio, which keeps it and tells the mesh, and
++ *        kept as the map's home, like a long press on the map's middle button does with the map's middle
++ */
++void TFTView_320x240::setFixedPositionHere(void)
++{
++    float lat, lon;
++    map->getScrolledLocation(lat, lon);
++    int32_t ilat = lat * 1e7f, ilon = lon * 1e7f;
++    map->setHomeLocation(lat, lon);
++    db.uiConfig.has_map_data = true;
++    db.uiConfig.map_data.has_home = true;
++    db.uiConfig.map_data.home.latitude = ilat;
++    db.uiConfig.map_data.home.longitude = ilon;
++    db.uiConfig.map_data.home.zoom = MapTileSettings::getZoomLevel();
++    controller->storeUIConfig(db.uiConfig);
++    controller->sendConfig(meshtastic_Position{.has_latitude_i = true,
++                                               .latitude_i = ilat,
++                                               .has_longitude_i = true,
++                                               .longitude_i = ilon,
++                                               .time = uint32_t(VALID_TIME(actTime) ? actTime : 0),
++                                               .location_source = meshtastic_Position_LocSource_LOC_MANUAL});
++    // the radio turns fixed position on with it, without telling us
++    db.config.position.fixed_position = true;
++    updateMapPinButton();
++    updatePosition(ownNode, ilat, ilon, 0, 0, 0);
++    Themes::recolorText(objects.home_location_label, false);
++    setMapPinMode(false);
++    map->forceRedraw();
++}
++
++// turns fixed position off: the radio forgets the position and uses the GPS again, if there is one
++void TFTView_320x240::removeFixedPosition(void)
++{
++    controller->sendAdminMessage(meshtastic_AdminMessage{.which_payload_variant = meshtastic_AdminMessage_remove_fixed_position_tag,
++                                                         .remove_fixed_position = true},
++                                 ownNode);
++    db.config.position.fixed_position = false;
++    updateMapPinButton();
++    Themes::recolorText(objects.home_location_label, true);
++    setMapPinMode(false);
++}
++
++/**
++ * @brief the pin button, the pin drawn over the map, and the bar of pin mode: the pin's place, Set and
++ *        Cancel; in pin mode the arrows or W A S D (and the trackball) move the map a bit, I and O zoom,
++ *        Enter sets, Esc cancels; a tap on the map centers it there
++ */
++void TFTView_320x240::createMapPin(void)
++{
++    lv_obj_t *btn = mapPin.button = lv_obj_create(objects.map_panel);
++    lv_obj_remove_style_all(btn);
++    lv_obj_set_size(btn, 42, 32);
++    lv_obj_set_align(btn, LV_ALIGN_TOP_LEFT);
++    lv_obj_set_clickable(btn, true);
++    lv_obj_set_gesture_bubble(btn, false);
++    lv_obj_set_scrollable(btn, false);
++    add_style_map_arrow_style(btn);
++    lv_obj_set_style_bg_image_src(btn, mapPinIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_add_event_cb(btn, [](lv_event_t *e) { THIS->setMapPinMode(!mapPin.on); }, LV_EVENT_CLICKED, NULL);
++    lv_group_add_obj(lv_group_get_default(), btn);
++
++    lv_obj_add_event_cb(objects.raw_map_panel, mapPinDraw, LV_EVENT_DRAW_POST, NULL);
++    // a tap centers the map on that spot (a swipe moves the map as always)
++    lv_obj_add_event_cb(
++        objects.raw_map_panel,
++        [](lv_event_t *e) {
++            lv_indev_t *indev = lv_indev_active();
++            if (!mapPin.on || !indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER ||
++                lv_indev_get_gesture_dir(indev) != LV_DIR_NONE)
++                return;
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t area;
++            lv_obj_get_coords(objects.raw_map_panel, &area);
++            int32_t originX, originY;
++            THIS->map->getOrigin(originX, originY);
++            double world = (double)MapTileSettings::getTileSize() * (1 << MapTileSettings::getZoomLevel());
++            double x = (originX + pt.x - area.x1) / world, y = (originY + pt.y - area.y1) / world;
++            float lon = x * 360.0 - 180.0, lat = std::atan(std::sinh(M_PI * (1 - 2 * y))) * 180.0 / M_PI;
++            THIS->map->setScrolledPosition(lat, lon);
++            THIS->updateLocationMap(THIS->map->getObjectsOnMap());
++            THIS->updateMapPinLabel();
++        },
++        LV_EVENT_SHORT_CLICKED, NULL);
++    lv_obj_add_event_cb(
++        objects.raw_map_panel,
++        [](lv_event_t *e) {
++            if (mapPin.on) {
++                THIS->ui_screen_event_cb(e);
++                THIS->updateMapPinLabel();
++            }
++        },
++        LV_EVENT_GESTURE, NULL);
++
++    lv_obj_t *bar = mapPin.bar = lv_obj_create(objects.map_panel);
++    add_style_panel_style(bar);
++    lv_obj_set_size(bar, 178, 62);
++    lv_obj_set_align(bar, LV_ALIGN_BOTTOM_LEFT);
++    lv_obj_set_style_pad_all(bar, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(bar, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(bar, 220, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scrollable(bar, false);
++    lv_obj_set_gesture_bubble(bar, false);
++    lv_obj_set_hidden(bar, true);
++    mapPin.label = lv_label_create(bar);
++    lv_obj_set_style_text_font(mapPin.label, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(mapPin.label, 2, 0);
++    lv_obj_t *hint = lv_label_create(bar);
++    lv_label_set_text(hint, _("Tap the map to move the pin"));
++    lv_obj_set_style_text_font(hint, &lv_font_montserrat_10, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(hint, 2, 15);
++
++    // in pin mode the keys move and zoom the map instead of the focus
++    auto keys = [](lv_event_t *e) {
++        uint32_t key = lv_event_get_key(e);
++        uint32_t k = key < 0x80 ? tolower(key) : key;
++        int16_t dx = 0, dy = 0;
++        if (k == LV_KEY_LEFT || k == 'a')
++            dx = 1;
++        else if (k == LV_KEY_RIGHT || k == 'd')
++            dx = -1;
++        else if (k == LV_KEY_UP || k == 'w')
++            dy = 1;
++        else if (k == LV_KEY_DOWN || k == 's')
++            dy = -1;
++        if (dx || dy) {
++            if (THIS->map->redrawComplete() && !THIS->map->scroll(dx, dy, 8))
++                THIS->map->forceRedraw();
++            THIS->updateLocationMap(THIS->map->getObjectsOnMap());
++        } else if (k == 'i' || k == 'o') {
++            k == 'i' ? ui_event_zoomIn(e) : ui_event_zoomOut(e);
++            lv_slider_set_value(objects.zoom_slider, MapTileSettings::getZoomLevel(), LV_ANIM_OFF);
++        } else if (key == LV_KEY_ESC) {
++            THIS->setMapPinMode(false);
++        } else {
++            return;
++        }
++        THIS->updateMapPinLabel();
++        lv_event_stop_processing(e);
++    };
++    auto button = [&](const char *text, int32_t x, uint32_t color, lv_event_cb_t cb) {
++        lv_obj_t *b = lv_btn_create(bar);
++        lv_obj_set_pos(b, x, 28);
++        lv_obj_set_size(b, 82, 26);
++        lv_obj_set_style_bg_color(b, lv_color_hex(color), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(b, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_shadow_width(b, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(b, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_outline_color(b, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_set_style_outline_width(b, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_set_gesture_bubble(b, false);
++        lv_obj_t *l = lv_label_create(b);
++        lv_label_set_text(l, text);
++        lv_obj_center(l);
++        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
++        lv_obj_add_event_cb(b, keys, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
+         lv_obj_add_flag(b, LV_OBJ_FLAG_LETTER_KEYS);
++        lv_group_add_obj(lv_group_get_default(), b);
++        return b;
++    };
++    mapPin.set = button(_("Set"), 0, 0xff2e7d32, [](lv_event_t *e) { THIS->setFixedPositionHere(); });
++    mapPin.off = button(_("Off"), 54, 0xffc62828, [](lv_event_t *e) { THIS->removeFixedPosition(); });
++    lv_obj_set_width(mapPin.off, 52);
++    mapPin.cancel = button(_("Cancel"), 86, 0xff216ad8, [](lv_event_t *e) { THIS->setMapPinMode(false); });
++    updateMapPinButton();
++}
++
+ void TFTView_320x240::loadMap(void)
+ {
+     if (!map) {
+@@ -19775,8 +21555,15 @@ void TFTView_320x240::loadMap(void)
+         map->setBackupService(new AsyncTileService(new URLService(saveTile)));
+ #endif
+         mapFilterPublicationValid = false;
++        loadForeground(foregroundStyle); // applied once the maps on the SD card are known
++        {
++            MapTile::ColorKeys keys;
++            loadTransparent(keys);
++            map->setOverlayColorKeys(keys);
++        }
+         map->setHomeLocationImage(objects.home_location_image);
+         lv_obj_add_event_cb(objects.raw_map_panel, ui_event_gps_overlay, LV_EVENT_DRAW_POST, NULL);
++        createMapPin();
+         lv_obj_set_clickable(objects.home_location_image, true);
+         lv_obj_add_event_cb(objects.home_location_image, ui_event_mapNodeButton, LV_EVENT_CLICKED, (void *)ownNode);
+ 
+@@ -19872,6 +21659,7 @@ void TFTView_320x240::loadMap(void)
+                 MapTileSettings::setPMTiles(false);
+                 lv_obj_set_hidden(objects.map_style_dropdown, true);
+                 lv_obj_set_hidden(objects.map_url_dropdown, true);
++                map->setOverlay(nullptr);
+             } else if (!mapStyles.empty()) {
+                 // populate style dropdown
+                 bool savedStyleOK = false;
+@@ -19904,6 +21692,19 @@ void TFTView_320x240::loadMap(void)
+                         }
+                     }
+                 }
++                // the foreground list: None and the same maps
++                const std::string foreground = foregroundStyle;
++                bool foregroundOK = false;
++                lv_dropdown_set_options(mapForegroundDropdown, _("None"));
++                for (auto &it : mapStyles) {
++                    lv_dropdown_add_option(mapForegroundDropdown, it.c_str(), LV_DROPDOWN_POS_LAST);
++                    if (it == foreground) {
++                        lv_dropdown_set_selected(mapForegroundDropdown, lv_dropdown_get_option_count(mapForegroundDropdown) - 1);
++                        foregroundOK = true;
++                    }
++                }
++                setForegroundMap(foregroundOK ? foreground.c_str() : "", false);
++
+                 auto providers = TileProvider::providers();
+                 if (!providers.empty()) {
+                     lv_dropdown_set_options(objects.map_url_dropdown, providers.c_str());
+@@ -19930,6 +21731,7 @@ void TFTView_320x240::loadMap(void)
+             } else {
+                 MapTileSettings::setPMTiles(false);
+                 showUrlInputArea(true);
++                map->setOverlay(nullptr);
+                 // messageAlert(_("No map tiles found on SDCard!"), true);
+             }
+             map->forceRedraw();
+@@ -23439,6 +25241,7 @@ void TFTView_320x240::updatePositionConfig(const meshtastic_Config_PositionConfi
+         Themes::recolorText(objects.home_location_label, !cfg.fixed_position);
+     }
+     Themes::recolorButton(objects.home_location_button, cfg.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED);
++    updateMapPinButton();
+ }
+ 
+ void TFTView_320x240::updatePowerConfig(const meshtastic_Config_PowerConfig &cfg)
+@@ -25278,8 +27081,20 @@ void TFTView_320x240::task_handler(void)
+ 
+     if (screensInitialised) {
+ 
+-        if (map && activePanel == objects.map_panel)
++        if (map && activePanel == objects.map_panel) {
++            const uint32_t start = lv_tick_get();
+             map->task_handler();
++            // drawing the map (all of it again after a halo or transparent colour change) can take seconds on the
++            // device; that time doesn't count towards the device timeout
++            const uint32_t busy = lv_tick_elaps(start);
++            lv_display_t *display = lv_display_get_default();
++            if (busy > 50 && display) {
++                if (lv_display_get_inactive_time(display) > busy)
++                    display->last_activity_time += busy;
++                else
++                    lv_display_trigger_activity(display);
++            }
++        }
+ 
+         if (curtime < lastrun1) {
+             // the clock was set back (e.g. by hand): start the timers again from now, else nothing
+diff --git a/source/graphics/map/MapPanel.cpp b/source/graphics/map/MapPanel.cpp
+index 97693f4ed0c710be905118d8d45c81c39dedd623..0ca9b5b994e51efb49250823435c97fd0723a2cb 100644
+--- a/source/graphics/map/MapPanel.cpp
++++ b/source/graphics/map/MapPanel.cpp
+@@ -287,6 +287,12 @@ void MapPanel::setScrolledPosition(float lat, float lon)
+     center();
+ }
+ 
++void MapPanel::getScrolledLocation(float &lat, float &lon) const
++{
++    lat = scrolled.latitude;
++    lon = scrolled.longitude;
++}
++
+ void MapPanel::setGpsPosition(float lat, float lon)
+ {
+     current = GeoPoint(lat, lon, MapTileSettings::getZoomLevel());
+@@ -566,6 +572,109 @@ void MapPanel::setNoTileImage(const lv_image_dsc_t *img_src)
+     noTileImage = img_src;
+ }
+ 
++void MapPanel::setOverlay(MapTile::OverlayLoader loader)
++{
++    MapTile::overlayLoader = loader;
++    needsRedraw = true;
++}
++
++void MapPanel::setOverlayColorKeys(const MapTile::ColorKeys &keys)
++{
++    MapTile::overlayKeys = keys;
++    if (MapTile::overlayLoader)
++        needsRedraw = true;
++}
++
++bool MapPanel::overlayColorAt(int16_t px, int16_t py, uint8_t &r, uint8_t &g, uint8_t &b) const
++{
++    for (auto &it : tiles)
++        if (it.second->overlayColor(px, py, r, g, b))
++            return true;
++    return false;
++}
++
++// the largest difference of the 8-bit R, G and B of two RGB565 colours
++static int distance565(uint16_t a, uint16_t b)
++{
++    const int dr = LV_ABS(((a >> 11) & 0x1F) - ((b >> 11) & 0x1F)) * 255 / 31;
++    const int dg = LV_ABS(((a >> 5) & 0x3F) - ((b >> 5) & 0x3F)) * 255 / 63;
++    const int db = LV_ABS((a & 0x1F) - (b & 0x1F)) * 255 / 31;
++    return LV_MAX(LV_MAX(dr, dg), db);
++}
++
++/**
++ * the second map's most common colours in the visible part of its tiles (only the second map's own pixels, not a
++ * painted halo), leaving out shades within 8 levels of a more common one; one pass over the pixels into a small
++ * hash table (a tile of a schematic map has a few hundred colours, runs of one colour count in one step);
++ * returns how many colours are in colors and counts
++ */
++int MapPanel::overlayTopColors(uint16_t *colors, uint32_t *counts, int max, uint32_t &total) const
++{
++    constexpr uint32_t SLOTS = 4096;
++    struct Slot {
++        uint32_t count;
++        uint16_t color;
++    };
++    total = 0;
++    Slot *slots = (Slot *)lv_malloc_zeroed(SLOTS * sizeof(Slot));
++    if (!slots)
++        return 0;
++    for (auto &it : tiles) {
++        const lv_image_dsc_t *dsc = it.second->overlayImage();
++        if (!dsc || (dsc->header.cf != LV_COLOR_FORMAT_RGB565 && dsc->header.cf != LV_COLOR_FORMAT_RGB565A8))
++            continue;
++        const int32_t w = dsc->header.w, h = dsc->header.h;
++        const uint16_t *px = (const uint16_t *)dsc->data;
++        const uint8_t *alpha = dsc->header.cf == LV_COLOR_FORMAT_RGB565A8 ? dsc->data + w * h * 2 : nullptr;
++        // the part of the tile on the panel
++        const int32_t tx = it.second->getX(), ty = it.second->getY();
++        const int32_t x0 = LV_MAX(0, -tx), x1 = LV_MIN(w, widthPixel - tx);
++        const int32_t y0 = LV_MAX(0, -ty), y1 = LV_MIN(h, heightPixel - ty);
++        for (int32_t y = y0; y < y1; y++) {
++            Slot *slot = nullptr;
++            for (int32_t x = x0; x < x1; x++) {
++                const uint32_t i = y * w + x;
++                if (alpha && alpha[i] == MapTile::ColorKeys::HALO_ALPHA)
++                    continue;
++                total++;
++                if (!slot || slot->color != px[i]) {
++                    slot = nullptr;
++                    uint32_t hash = (px[i] * 2654435761u) >> 20;
++                    for (int probe = 0; probe < 32 && !slot; probe++, hash = (hash + 1) & (SLOTS - 1)) {
++                        if (!slots[hash].count)
++                            slots[hash].color = px[i];
++                        if (slots[hash].color == px[i])
++                            slot = &slots[hash];
++                    }
++                    if (!slot) // the table is full around here: a rare colour
++                        continue;
++                }
++                slot->count++;
++            }
++        }
++    }
++
++    int found = 0;
++    for (int tries = 0; found < max && tries < max * 4; tries++) {
++        Slot *best = nullptr;
++        for (uint32_t s = 0; s < SLOTS; s++)
++            if (slots[s].count && (!best || slots[s].count > best->count))
++                best = &slots[s];
++        if (!best)
++            break;
++        bool shade = false;
++        for (int j = 0; j < found && !shade; j++)
++            shade = distance565(best->color, colors[j]) <= 8;
++        if (!shade) {
++            colors[found] = best->color;
++            counts[found++] = best->count;
++        }
++        best->count = 0;
++    }
++    lv_free(slots);
++    return found;
++}
++
+ void MapPanel::forceRedraw(bool onlyObjects)
+ {
+     if (onlyObjects) {
+diff --git a/source/graphics/map/MapTile.cpp b/source/graphics/map/MapTile.cpp
+index 8a99d8ddb4b742da1c66603f9bdf32e4a8960886..d582d2be574a0623aeb1c7bd68ec57b74ff7a4e0 100644
+--- a/source/graphics/map/MapTile.cpp
++++ b/source/graphics/map/MapTile.cpp
+@@ -11,8 +11,11 @@ LV_IMAGE_DECLARE(img_no_tile_image);
+ 
+ OSMTiles<lv_obj_t> *osm = nullptr;
+ 
++MapTile::OverlayLoader MapTile::overlayLoader;
++MapTile::ColorKeys MapTile::overlayKeys;
++
+ MapTile::MapTile(uint32_t xTile, uint32_t yTile)
+-    : OSMTiles<lv_obj_t>::Tile(xTile, yTile, MapTileSettings::getZoomLevel()), img(nullptr), lbl(nullptr)
++    : OSMTiles<lv_obj_t>::Tile(xTile, yTile, MapTileSettings::getZoomLevel()), img(nullptr), lbl(nullptr), overlay(nullptr)
+ {
+     // singleton should be already created
+     assert(osm != nullptr);
+@@ -60,15 +63,181 @@ bool MapTile::load(lv_obj_t *p, int16_t posx, int16_t posy, const lv_image_dsc_t
+             lv_label_set_text_fmt(lbl, "(%d/%d/%d)", MapTileSettings::getZoomLevel(), xTile, yTile);
+         }
+     }
++    loadOverlay(p);
+     return result;
+ }
+ 
++/**
++ * put the second map's tile over this one, if there is a second map and it has this tile
++ */
++void MapTile::loadOverlay(lv_obj_t *p)
++{
++    if (!overlayLoader)
++        return;
++    overlay = lv_image_create(p);
++    lv_obj_set_pos(overlay, x, y);
++    lv_obj_set_size(overlay, MapTileSettings::getTileSize(), MapTileSettings::getTileSize());
++    lv_obj_set_click_focusable(overlay, false);
++    lv_obj_set_clickable(overlay, false);
++    if (!overlayLoader(zoomLevel, xTile, yTile, overlay)) {
++        deleteImage(overlay);
++        overlay = nullptr;
++    } else if (overlayKeys.count) {
++        applyColorKey(overlay);
++    }
++}
++
++static inline void rgb565To888(uint16_t px, uint8_t &r, uint8_t &g, uint8_t &b)
++{
++    r = ((px >> 8) & 0xF8) | (px >> 13);
++    g = ((px >> 3) & 0xFC) | ((px >> 9) & 0x03);
++    b = ((px << 3) & 0xF8) | ((px >> 2) & 0x07);
++}
++
++static inline uint16_t greyTo565(uint8_t l)
++{
++    return ((l & 0xF8) << 8) | ((l & 0xFC) << 3) | (l >> 3);
++}
++
++/**
++ * every pixel of an alpha plane gets the largest alpha of its 3x3 neighbourhood (in the tile): a row pass, then a
++ * column pass with the original rows above and below kept aside
++ */
++static void growAlpha(uint8_t *alpha, uint32_t w, uint32_t h)
++{
++    for (uint32_t y = 0; y < h; y++) {
++        uint8_t *row = alpha + y * w;
++        uint8_t prev = row[0];
++        for (uint32_t x = 0; x < w; x++) {
++            const uint8_t cur = row[x];
++            row[x] = LV_MAX(LV_MAX(prev, cur), x + 1 < w ? row[x + 1] : cur);
++            prev = cur;
++        }
++    }
++    uint8_t *above = (uint8_t *)lv_malloc(w * 2);
++    if (!above)
++        return;
++    uint8_t *cur = above + w;
++    memcpy(above, alpha, w);
++    for (uint32_t y = 0; y < h; y++) {
++        uint8_t *row = alpha + y * w;
++        const uint8_t *below = y + 1 < h ? row + w : row;
++        memcpy(cur, row, w);
++        for (uint32_t x = 0; x < w; x++)
++            row[x] = LV_MAX(LV_MAX(above[x], cur[x]), below[x]);
++        memcpy(above, cur, w);
++    }
++    lv_free(above);
++}
++
++/**
++ * make the colour keys' pixels of a decoded tile image (RGB565 or L8, owned by the tile) transparent:
++ * the image becomes RGB565A8, its colours followed by an alpha plane
++ */
++void MapTile::applyColorKey(lv_obj_t *image)
++{
++    lv_image_dsc_t *dsc = (lv_image_dsc_t *)lv_image_get_src(image);
++    if (!dsc || lv_image_src_get_type(dsc) != LV_IMAGE_SRC_VARIABLE || dsc->header.magic != LV_IMAGE_HEADER_MAGIC ||
++        !(dsc->header.flags & LV_IMAGE_FLAGS_USER1))
++        return;
++    const lv_color_format_t cf = (lv_color_format_t)dsc->header.cf;
++    if (cf != LV_COLOR_FORMAT_RGB565 && cf != LV_COLOR_FORMAT_L8)
++        return;
++    const uint32_t w = dsc->header.w, h = dsc->header.h, n = w * h;
++    uint8_t *data = (uint8_t *)lv_malloc(n * 3);
++    if (!data)
++        return;
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + n * 2;
++    for (uint32_t i = 0; i < n; i++) {
++        const uint16_t px = cf == LV_COLOR_FORMAT_RGB565 ? ((const uint16_t *)dsc->data)[i] : greyTo565(dsc->data[i]);
++        uint8_t r, g, b;
++        rgb565To888(px, r, g, b);
++        rgb[i] = px;
++        // fully transparent within one of the colours' ranges, fully opaque outside them
++        int a = 255;
++        for (int k = 0; k < overlayKeys.count && a; k++) {
++            const ColorKey &key = overlayKeys.key[k];
++            if (key.distance(r, g, b) <= key.tolerance)
++                a = 0;
++        }
++        alpha[i] = a == ColorKeys::HALO_ALPHA ? a - 1 : a; // that one marks a painted halo pixel
++    }
++    if (overlayKeys.halo) {
++        // a halo in its own colour: the pixels the halo makes (more) opaque are painted
++        uint8_t hr, hg, hb;
++        uint8_t *before = overlayKeys.haloRGB(hr, hg, hb) ? (uint8_t *)lv_malloc(n) : nullptr;
++        if (before)
++            memcpy(before, alpha, n);
++        for (int pass = 0; pass < overlayKeys.halo; pass++)
++            growAlpha(alpha, w, h);
++        if (before) {
++            const uint16_t color = ((hr & 0xF8) << 8) | ((hg & 0xFC) << 3) | (hb >> 3);
++            for (uint32_t i = 0; i < n; i++) {
++                if (alpha[i] > before[i]) {
++                    rgb[i] = color;
++                    alpha[i] = LV_MIN(alpha[i], ColorKeys::HALO_ALPHA);
++                }
++            }
++            lv_free(before);
++        }
++    }
++
++    // swap the pixels under the image object, so it reads the new header
++    lv_image_set_src(image, NULL);
++    lv_image_cache_drop(dsc);
++    lv_free((void *)dsc->data);
++    dsc->data = data;
++    dsc->data_size = n * 3;
++    dsc->header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc->header.stride = w * 2;
++    lv_image_set_src(image, dsc);
++}
++
++const lv_image_dsc_t *MapTile::overlayImage(void) const
++{
++    if (!overlay)
++        return nullptr;
++    const lv_image_dsc_t *dsc = (const lv_image_dsc_t *)lv_image_get_src(overlay);
++    if (!dsc || lv_image_src_get_type(dsc) != LV_IMAGE_SRC_VARIABLE || dsc->header.magic != LV_IMAGE_HEADER_MAGIC ||
++        !dsc->data)
++        return nullptr;
++    return dsc;
++}
++
++bool MapTile::overlayColor(int16_t px, int16_t py, uint8_t &r, uint8_t &g, uint8_t &b) const
++{
++    if (!overlay)
++        return false;
++    const lv_image_dsc_t *dsc = (const lv_image_dsc_t *)lv_image_get_src(overlay);
++    if (!dsc || lv_image_src_get_type(dsc) != LV_IMAGE_SRC_VARIABLE || dsc->header.magic != LV_IMAGE_HEADER_MAGIC ||
++        !dsc->data)
++        return false;
++    const int32_t ix = px - x, iy = py - y;
++    if (ix < 0 || iy < 0 || ix >= (int32_t)dsc->header.w || iy >= (int32_t)dsc->header.h)
++        return false;
++    const uint32_t i = iy * dsc->header.w + ix;
++    switch (dsc->header.cf) {
++    case LV_COLOR_FORMAT_RGB565:
++    case LV_COLOR_FORMAT_RGB565A8:
++        rgb565To888(((const uint16_t *)dsc->data)[i], r, g, b);
++        return true;
++    case LV_COLOR_FORMAT_L8:
++        r = g = b = dsc->data[i];
++        return true;
++    default:
++        return false;
++    }
++}
++
+ bool MapTile::move(int16_t posx, int16_t posy)
+ {
+     x += posx;
+     y += posy;
+     if (img)
+         lv_obj_set_pos(img, x, y);
++    if (overlay)
++        lv_obj_set_pos(overlay, x, y);
+     if (MapTileSettings::getDebug()) {
+         lv_label_set_text_fmt(lbl, "(%d/%d/%d) -> %d,%d", MapTileSettings::getZoomLevel(), xTile, yTile, x, y);
+     }
+@@ -113,10 +282,22 @@ void MapTile::applyImage(lv_image_dsc_t *img_dsc)
+ 
+ void MapTile::removeImage(void)
+ {
++    if (overlay) {
++        deleteImage(overlay);
++        overlay = nullptr;
++    }
+     if (!img) {
+         return;
+     }
++    deleteImage(img);
++    img = nullptr;
++}
+ 
++/**
++ * delete a tile image object, and its image if the tile owns it
++ */
++void MapTile::deleteImage(lv_obj_t *img)
++{
+     const void *src = lv_image_get_src(img);
+     /* clear the source first so LVGL stops referencing it */
+     lv_image_set_src(img, NULL);
+@@ -138,7 +319,6 @@ void MapTile::removeImage(void)
+     }
+ 
+     lv_obj_delete(img);
+-    img = nullptr;
+ }
+ 
+ MapTile::~MapTile()
+diff --git a/source/graphics/map/PMTileService.cpp b/source/graphics/map/PMTileService.cpp
+index 8ea64aec0b3043db2056b85bb2d66661fec5ffd0..559c9154a117442e57bd7aa8128748cb09081710 100644
+--- a/source/graphics/map/PMTileService.cpp
++++ b/source/graphics/map/PMTileService.cpp
+@@ -9,14 +9,20 @@ PMTileService::PMTileService(IStorage &storage, ITileService *fb)
+     : ITileService(nullptr), storage(storage), fallback(fb), openedGeneration(0), archiveValid(false), pmHeader{}
+ {
+     openedStyle[0] = '\0';
++    fixedStyle[0] = '\0';
+     memset(cachedDirOffset, 0, sizeof(cachedDirOffset));
+     initPNGDecoder();
+ }
+ 
+-static bool archivePathForStyle(char *dst, size_t dstSize)
++void PMTileService::setStyle(const char *style)
++{
++    MapTileSettings::styleToDir(style, fixedStyle, sizeof(fixedStyle));
++}
++
++static bool archivePathForStyle(const char *style, char *dst, size_t dstSize)
+ {
+     char dir[MapTileSettings::TILE_STYLE_SIZE];
+-    MapTileSettings::styleToDir(MapTileSettings::getTileStyle(), dir, sizeof(dir));
++    MapTileSettings::styleToDir(style, dir, sizeof(dir));
+     if (!dir[0])
+         return false;
+     int len = snprintf(dst, dstSize, "%s/%s/%s%s", MapTileSettings::getPrefix(), dir, dir, MapTileSettings::PMTILES_EXTENSION);
+@@ -32,7 +38,8 @@ PMTileService::~PMTileService()
+ bool PMTileService::load(const char *name, void *img)
+ {
+     uint32_t z, x, y;
+-    if (MapTileSettings::isPMTiles() && parseZXY(name, z, x, y) && openArchive() && loadFromArchive(z, x, y, img)) {
++    if ((fixedStyle[0] || MapTileSettings::isPMTiles()) && parseZXY(name, z, x, y) && openArchive() &&
++        loadFromArchive(z, x, y, img)) {
+         return true;
+     }
+     return fallback ? fallback->load(name, img) : false;
+@@ -79,7 +86,7 @@ void PMTileService::closeArchive(void)
+ 
+ bool PMTileService::openArchive(void)
+ {
+-    const char *style = MapTileSettings::getTileStyle();
++    const char *style = fixedStyle[0] ? fixedStyle : MapTileSettings::getTileStyle();
+     if (openedStyle[0] && strcmp(openedStyle, style) == 0 && openedGeneration == storage.generation()) {
+         return archiveValid;
+     }
+@@ -89,7 +96,7 @@ bool PMTileService::openArchive(void)
+     openedGeneration = storage.generation();
+ 
+     char fname[128];
+-    if (!archivePathForStyle(fname, sizeof(fname))) {
++    if (!archivePathForStyle(style, fname, sizeof(fname))) {
+         ILOG_ERROR("Invalid pmtiles style: %s", style);
+         return false;
+     }
+@@ -113,7 +120,9 @@ bool PMTileService::openArchive(void)
+     ILOG_DEBUG("PMTiles zoom: %d..%d, clustered: %d", (uint16_t)pmHeader.min_zoom, (uint16_t)pmHeader.max_zoom,
+                pmHeader.clustered);
+ 
+-    if (pmHeader.tile_type != pmtiles::TILETYPE_PNG && pmHeader.tile_type != pmtiles::TILETYPE_UNKNOWN) {
++    // the tile decoders tell PNG and JPEG apart by their signature
++    if (pmHeader.tile_type != pmtiles::TILETYPE_PNG && pmHeader.tile_type != pmtiles::TILETYPE_JPEG &&
++        pmHeader.tile_type != pmtiles::TILETYPE_UNKNOWN) {
+         ILOG_ERROR("Unsupported tile type: %d", (uint16_t)pmHeader.tile_type);
+     } else if (pmHeader.tile_compression != pmtiles::COMPRESSION_NONE &&
+                pmHeader.tile_compression != pmtiles::COMPRESSION_UNKNOWN) {
+diff --git a/source/util/PNGdecoder.cpp b/source/util/PNGdecoder.cpp
+index 8fc63d04944f23dfc83a191567f295c538184a3e..6d583ad6273f461b7ffaf04b411744de92ecbead 100644
+--- a/source/util/PNGdecoder.cpp
++++ b/source/util/PNGdecoder.cpp
+@@ -1,6 +1,8 @@
+ #include "core/lv_global.h"
++#include "libs/tjpgd/tjpgd.h"
+ #include "util/ILog.h"
+ #include <PNGdec.h>
++#include <cstring>
+ #include <mutex>
+ #include <new> // Required for placement new syntax
+ 
+@@ -46,6 +48,113 @@ void initPNGDecoder(void)
+ }
+ #endif
+ 
++// ------------------------------------------------------------------------------
++// JPEG tiles (e.g. satellite imagery) are decoded with LVGL's TJpgDec into the same formats as PNG
++
++struct JPEGDecodeContext {
++    const uint8_t *src;
++    size_t size;
++    size_t pos;
++    void *destBuffer; // RGB565 or L8
++    int width;
++    bool grey;
++};
++
++static std::mutex jpegMutex;
++
++static bool isJPEG(const void *data, size_t size)
++{
++    const uint8_t *p = (const uint8_t *)data;
++    return size >= 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF;
++}
++
++// TJpgDec input callback: copy (or skip, when buf is null) the next len bytes of the in-memory image
++static size_t jpegInput(JDEC *jd, uint8_t *buf, size_t len)
++{
++    JPEGDecodeContext *ctx = (JPEGDecodeContext *)jd->device;
++    if (len > ctx->size - ctx->pos)
++        len = ctx->size - ctx->pos;
++    if (buf)
++        memcpy(buf, ctx->src + ctx->pos, len);
++    ctx->pos += len;
++    return len;
++}
++
++// TJpgDec output callback: one block of MCUs into the destination canvas
++// (LVGL's TJpgDec writes 24-bit pixels in B, G, R byte order)
++static int jpegOutput(JDEC *jd, void *bitmap, JRECT *rect)
++{
++    JPEGDecodeContext *ctx = (JPEGDecodeContext *)jd->device;
++    const uint8_t *bgr = (const uint8_t *)bitmap;
++    for (int y = rect->top; y <= rect->bottom; y++) {
++        for (int x = rect->left; x <= rect->right; x++, bgr += 3) {
++            if (ctx->grey) {
++                ((uint8_t *)ctx->destBuffer)[y * ctx->width + x] = (uint8_t)((bgr[2] * 77 + bgr[1] * 150 + bgr[0] * 29) >> 8);
++            } else {
++                ((uint16_t *)ctx->destBuffer)[y * ctx->width + x] =
++                    (uint16_t)(((bgr[2] & 0xF8) << 8) | ((bgr[1] & 0xFC) << 3) | (bgr[0] >> 3));
++            }
++        }
++    }
++    return 1;
++}
++
++static bool decodeJPEG(const void *data, size_t size, lv_image_dsc_t **img, bool grey)
++{
++    std::lock_guard<std::mutex> lock(jpegMutex);
++    static uint8_t *pool = nullptr;
++    const size_t poolSize = 4096;
++    if (!pool)
++        pool = (uint8_t *)lv_malloc(poolSize);
++    if (!pool)
++        return false;
++
++    uint32_t start = millis();
++    JPEGDecodeContext ctx{(const uint8_t *)data, size, 0, nullptr, 0, grey};
++    JDEC jd;
++    JRESULT rc = jd_prepare(&jd, jpegInput, pool, poolSize, &ctx);
++    if (rc != JDR_OK) {
++        ILOG_ERROR("TJpgDec failed to open image RAM data: %d", rc);
++        return false;
++    }
++
++    const int width = jd.width;
++    const int height = jd.height;
++    const size_t bpp = grey ? sizeof(uint8_t) : sizeof(uint16_t);
++    ctx.destBuffer = lv_malloc(width * height * bpp);
++    if (!ctx.destBuffer)
++        return false;
++    ctx.width = width;
++
++    rc = jd_decomp(&jd, jpegOutput, 0);
++    if (rc != JDR_OK) {
++        ILOG_ERROR("TJpgDec decoding process failed: %d", rc);
++        lv_free(ctx.destBuffer);
++        return false;
++    }
++
++    *img = (lv_image_dsc_t *)lv_malloc_zeroed(sizeof(lv_image_dsc_t));
++    if (!*img) {
++        lv_free(ctx.destBuffer);
++        return false;
++    }
++
++    (*img)->header.magic = LV_IMAGE_HEADER_MAGIC;
++    (*img)->header.w = width;
++    (*img)->header.h = height;
++    (*img)->header.cf = grey ? LV_COLOR_FORMAT_L8 : LV_COLOR_FORMAT_RGB565;
++    (*img)->header.flags = LV_IMAGE_FLAGS_MODIFIABLE | LV_IMAGE_FLAGS_USER1;
++    {
++        std::lock_guard<std::mutex> serialLock(pngMutex);
++        (*img)->header.reserved_2 = ++imgSerial;
++    }
++    (*img)->data = (uint8_t *)ctx.destBuffer;
++    (*img)->data_size = width * height * bpp;
++
++    ILOG_DEBUG("decodeJPEG took %d ms", millis() - start);
++    return true;
++}
++
+ /**
+  * Double-Buffering Scratchpad technique:
+  * Decode the row into an ultra-fast Internal SRAM buffer (aligned to 32 bits).
+@@ -54,6 +163,8 @@ void initPNGDecoder(void)
+  */
+ bool decodeImgColor(const void *data, size_t size, lv_image_dsc_t **img)
+ {
++    if (isJPEG(data, size))
++        return decodeJPEG(data, size, img, false);
+     std::lock_guard<std::mutex> lock(pngMutex);
+     if (!png)
+         return false;
+@@ -169,6 +280,8 @@ static inline uint8_t rgb565ToGrey(uint16_t pixel)
+ 
+ bool decodeImgGrey(const void *data, size_t size, lv_image_dsc_t **img)
+ {
++    if (isJPEG(data, size))
++        return decodeJPEG(data, size, img, true);
+     std::lock_guard<std::mutex> lock(pngMutex);
+     if (!png)
+         return false;

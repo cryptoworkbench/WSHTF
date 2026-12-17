@@ -1,0 +1,1636 @@
+diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
+index 29d5235cc9a6b91af8cd08d7edb76fc8ea07733b..fdac835d2865b5e4e55f3d46513418a97d1a7242 100644
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -56,6 +56,8 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     void task_handler(void) override;
+     // the SD card (or the sim's folder) for the apps, nullptr while there's none
+     static IStorage *sdStorage(void);
++    // Alt+C (Ctrl+L in the simulator) locks the screen from anywhere; true when the key was it
++    static bool lockKey(lv_indev_t *indev, uint32_t key);
+     // keyboard keys that zoom, move or toggle fullscreen in the loved ones viewer; true when the key was used
+     static bool lovedOnesKey(lv_indev_t *indev, uint32_t key);
+ 
+@@ -306,8 +308,21 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     void ui_set_active(lv_obj_t *b, lv_obj_t *p, lv_obj_t *tp);
+     void showActivePanel(lv_obj_t *b, lv_obj_t *p, lv_obj_t *tp);
+     void focusActivePanel(void);
++    void showLockScreen(void);
++    void leaveLockScreen(void);
++    static void pinKeyPressed(char key);
++    void loadLockConfig(void);
++    bool saveLockConfig(const char *pin, bool lockMessages, char type);
++    static bool tryUnlock(const char *entered);
++    static void ui_event_lock_type(lv_event_t *e);
++    static void ui_event_lock_text(lv_event_t *e);
++    void createSwipeLock(void);
++    static void ui_event_lock_swipe(lv_event_t *e);
++    void updateLockLabel(void);
++    void createPinKeypads(void);
+     void createControlRowSetting(void);
+     static void ui_event_control_row_button(lv_event_t *e);
++    static void ui_event_lock_clock_button(lv_event_t *e);
+     void createLogoSetting(void);
+     static void ui_event_logo_button(lv_event_t *e);
+     void createLogoPage(void);
+@@ -317,6 +332,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     void createBootText(void);
+     void showBootText(void);
+     void applyBootText(void);
++    void showPinKeyboard(void);
++    static void ui_event_pin_keyboard(lv_event_t *e);
++    static void ui_event_lock_cancel_button(lv_event_t *e);
+     void restoreActivePanelFocus(void);
+     void restoreGroupFocus(lv_group_t *group, lv_obj_t *obj);
+     lv_obj_t *activeSettingsPanel(void) const;
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+index b479f4f5650a5c3ee9d9c67bbe4a6901cd19bca3..f469fb476e3d488329ed06fdac408b7fc01d7092 100644
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -159,6 +159,7 @@ enum ScrollDirection {
+ 
+ extern const char *firmware_version;
+ 
++        TFTView_320x240::lovedOnesKey(indev, key) ||
+ TFTView_320x240 *TFTView_320x240::gui = nullptr;
+ lv_obj_t *TFTView_320x240::spinnerButton = nullptr;
+ uint32_t TFTView_320x240::currentNode = 0;
+@@ -489,6 +490,7 @@ bool TFTView_320x240::setupUIConfig(const meshtastic_DeviceUIConfig &uiconfig)
+     state = MeshtasticView::eSetupUIConfig;
+ 
+     // now we have set language, continue creating all screens
++    const bool firstSetup = !screensInitialised;
+     if (!screensInitialised)
+         init_screens();
+ 
+@@ -516,11 +518,15 @@ bool TFTView_320x240::setupUIConfig(const meshtastic_DeviceUIConfig &uiconfig)
+     // set timeout
+     THIS->setTimeout(db.uiConfig.screen_timeout);
+ 
+-    // set screen/settings lock
+-    char buf[40];
+-    lv_snprintf(buf, 40, _("Lock: %s/%s"), db.uiConfig.screen_lock ? _("on") : _("off"),
+-                db.uiConfig.settings_lock ? _("on") : _("off"));
+-    lv_label_set_text(objects.basic_settings_screen_lock_label, buf);
++    // set screen/settings/messages lock
++    loadLockConfig();
++    updateLockLabel();
++    if (firstSetup && db.uiConfig.screen_lock) {
++        // require the PIN after boot too, not only after the screen went off
++        screenLocked = true;
++        screenUnlockRequest = true;
++        showLockScreen();
++    }
+ 
+     // set node filter options
+     meshtastic_NodeFilter &filter = db.uiConfig.node_filter;
+@@ -843,6 +849,90 @@ void TFTView_320x240::ui_event_control_row_button(lv_event_t *e)
+     updateControlRowLabel();
+ }
+ 
++// bar (tab icon and name) move right to make room for it while it's shown. "Lock screen clock": the same
++// clock at the top left of the lock screen
++static bool lockClockOn = true;
++static const char *lockClockFile = "/prefs/lockclock.dat";
++static lv_obj_t *lockClock = nullptr;
++static lv_obj_t *lockClockLabel = nullptr;
++
++static bool loadClockFlag(const char *path, bool dflt)
++{
++    File file = fileSystem.open(path, "r");
++    if (!file)
++        return dflt;
++    char on = dflt ? '1' : '0';
++    file.read((uint8_t *)&on, 1);
++    file.close();
++    return on == '1';
++}
++static void saveClockFlag(const char *path, bool on)
++{
++    File file = fileSystem.open(path, "w");
++        ILOG_ERROR("cannot write %s", path);
++        return;
++    file.write((const uint8_t *)(on ? "1\n" : "0\n"), 2);
++}
++ * @brief show the top bar and lock screen clocks with the current time (hh:mm, or --:-- while the time
++ *        isn't known)
++ */
++    if (!clockInUi && !lockClockOn)
++        return;
++    if (lockClockOn && lockClock && strcmp(lv_label_get_text(lockClock), buf) != 0)
++        lv_label_set_text(lockClock, buf);
++    if (!clockInUi || strcmp(lv_label_get_text(topClocks.front()), buf) == 0)
++        return;
++static void showLockClock(bool on)
++{
++    lockClockOn = on;
++    lv_obj_set_hidden(lockClock, !on);
++    lv_label_set_text(lockClockLabel, on ? _("Lock screen clock: On") : _("Lock screen clock: Off"));
++}
++
++static lv_obj_t *createClockButton(lv_obj_t *after, lv_obj_t **label, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_button_create(lv_obj_get_parent(after));
++    lv_obj_move_to_index(btn, lv_obj_get_index(after) + 1);
++
++    *label = lv_label_create(btn);
++    lv_obj_set_size(*label, LV_PCT(100), LV_SIZE_CONTENT);
++    lv_label_set_long_mode(*label, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_color(*label, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_align(*label, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_align(*label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    return btn;
++}
++
++/**
++ * @brief "Clock in UI: On/Off" and "Lock screen clock: On/Off" entries below "Control Row" in the
++ *        settings, a (hidden) clock in each top bar and one on the lock screen
++ */
++void TFTView_320x240::createClockSetting(void)
++{
++    lv_obj_t *btn = createClockButton(lv_obj_get_parent(controlRowLabel), &clockInUiLabel, ui_event_clock_button);
++    createClockButton(btn, &lockClockLabel, ui_event_lock_clock_button);
++
++    lockClock = lv_label_create(objects.lock_screen);
++    lv_obj_set_style_text_font(lockClock, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(lockClock, lv_obj_get_style_text_color(objects.lock_screen_digits_label, LV_PART_MAIN),
++                                LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_align(lockClock, LV_ALIGN_TOP_LEFT, 6, 6);
++    lv_label_set_text(lockClock, "--:--");
++
++    showTopClocks(loadClockFlag(clockInUiFile, false));
++    showLockClock(loadClockFlag(lockClockFile, true));
++}
++    saveClockFlag(clockInUiFile, clockInUi);
++    THIS->updateTime();
++
++void TFTView_320x240::ui_event_lock_clock_button(lv_event_t *e)
++{
++    if (THIS->activeSettings != eNone)
++        return;
++    showLockClock(!lockClockOn);
++    saveClockFlag(lockClockFile, lockClockOn);
++}
+ // "Logo": on the boot screen, in the top bar of the home tab and on the slider knobs. The logos are PNG and
+ // isn't there), chosen in the settings; the chosen one is kept scaled on flash, as the boot screen comes
+ // before the SD card, and taken again from the card when its file there has changed
+@@ -1397,8 +1487,11 @@ static void previewLogo(void)
+ }
+ 
+ /**
++ * @brief "Logo: <name>" entry below "Lock screen clock" in the settings; it opens the logo page
++ */
+ void TFTView_320x240::createLogoSetting(void)
+ {
++    lv_obj_t *clockButton = lv_obj_get_parent(lockClockLabel);
+     lv_obj_t *btn = logoPage.button = lv_button_create(lv_obj_get_parent(clockButton));
+     lv_obj_set_size(btn, LV_PCT(95), 30);
+     add_style_settings_button_style(btn);
+@@ -3265,6 +3358,7 @@ void TFTView_320x240::init_screens(void)
+     createLovedOnesButton();
+     // the home tab's frame is gone (see apply_style_home_container_style), its shadow too
+     lv_obj_set_style_shadow_width(objects.home_container, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    createPinKeypads();
+     createControlRowSetting();
+     createLogoSetting();
+     createBootTextSetting();
+@@ -3365,8 +3459,70 @@ void TFTView_320x240::init_screens(void)
+  * @param p main panel to set active
+  * @param tp top panel to set active
+  */
++static const uint32_t maxPinLength = 16;
++static const uint32_t maxTextLength = 32;
++static const char *lockConfigFile = "/prefs/uilock.dat";
++static char lockPin[maxTextLength + 1]; // PIN or text password
++// a new PIN or text password is only saved when it's entered twice: the first entry, while the
++// second one is asked for (empty otherwise)
++static char lockPinFirst[maxTextLength + 1];
++// lock type, stored as this letter in the lock config file
++enum LockType : char { eLockPin = 'P', eLockText = 'T', eLockSwipe = 'S' };
++static LockType lockType = eLockPin;       // type of the saved password
++static LockType lockTypeChoice = eLockPin; // type selected in the lock settings
++static bool messagesLock = false;
++static char pinEntered[maxPinLength + 1];
++static const uint32_t lockKeypadOkButton = 11;
++static lv_obj_t *lockCancelButton = nullptr;
++static lv_obj_t *pinKeyboard = nullptr;
++static lv_obj_t *messagesLockSwitch = nullptr;
++static lv_obj_t *lockTypeToggle = nullptr; // swipe / PIN / text triangle in the lock settings
++static lv_obj_t *lockPasswordLabel = nullptr;
++// lock screen widgets for a text password
++static lv_obj_t *lockTextBox = nullptr;
++static lv_obj_t *lockTextTitle = nullptr;
++static lv_obj_t *lockTextArea = nullptr;
++static lv_obj_t *lockTextKeyboard = nullptr;
++// swipe pattern: lock screen widgets, and the pattern setup page of the lock settings
++static lv_obj_t *lockSwipeBox = nullptr;
++static lv_obj_t *lockSwipeTitle = nullptr;
++static lv_obj_t *lockSwipePattern = nullptr;
++static lv_obj_t *lockPatternButton = nullptr;
++static lv_obj_t *swipeSetupPanel = nullptr;
++static lv_obj_t *swipeSetupTitle = nullptr;
++static lv_obj_t *swipeSetupPattern = nullptr;
++static char swipeSetupFirst[10]; // pattern drawn first on the setup page, to be drawn again
++
++static const char *printableChars(void)
++{
++    static char chars[0x7f - 0x20 + 1];
++    if (!chars[0]) {
++        for (char c = 0x20; c < 0x7f; c++)
++            chars[c - 0x20] = c;
++    }
++    return chars;
++}
++
++// panel to open once the messages lock is unlocked
++static struct {
++    lv_obj_t *button, *panel, *topPanel;
++} pendingMessages = {};
++static bool messagesUnlocking = false;
++
++static bool isMessagesPanel(lv_obj_t *panel)
++{
++    return panel && (panel == objects.chats_panel || panel == objects.messages_panel);
++}
++
+ void TFTView_320x240::ui_set_active(lv_obj_t *b, lv_obj_t *p, lv_obj_t *tp)
+ {
++    // messages lock: ask for the PIN whenever messages are opened from another panel
++    if (messagesLock && !messagesUnlocking && isMessagesPanel(p) && !isMessagesPanel(activePanel)) {
++        pendingMessages = {b, p, tp};
++        showLockScreen();
++        return;
++    }
++
+     showActivePanel(b, p, tp);
+     focusActivePanel();
+ }
+@@ -3400,6 +3556,1010 @@ void TFTView_320x240::focusActivePanel(void)
+     setGroupFocus(activePanel);
+ }
+ 
++
++static void showPinDigits(uint32_t count)
++{
++    char buf[2 * maxPinLength + 1];
++    for (uint32_t i = 0; i < count; i++) {
++        buf[2 * i] = '*';
++        buf[2 * i + 1] = ' ';
++    }
++    buf[count ? 2 * count - 1 : 0] = '\0';
++    lv_label_set_text(objects.lock_screen_digits_label, count ? buf : _("enter PIN"));
++}
++
++static bool validLockPassword(const char *password, LockType type)
++{
++    size_t len = strlen(password);
++    switch (type) {
++    case eLockText:
++        return len <= maxTextLength && strspn(password, printableChars()) == len;
++    case eLockSwipe:
++        // dots 1-9 (by rows from the top left), each at most once, at least 4 of them
++        if (len == 0)
++            return true;
++        if (len < 4 || len > 9 || strspn(password, "123456789") != len)
++            return false;
++        for (size_t i = 0; i < len; i++)
++            if (strchr(password + i + 1, password[i]))
++                return false;
++        return true;
++    default:
++        return len <= maxPinLength && strspn(password, "0123456789") == len;
++    }
++}
++
++/**
++ * @brief the password (PIN of any length or text), its type and the messages lock don't fit the UI
++ *        config protobuf, so they are kept in their own file: "<password>\n<messages lock 0/1>\n<P|T|S>\n"
++ *        (PIN, text or swipe pattern; a pattern is stored as its dots 1-9)
++ */
++void TFTView_320x240::loadLockConfig(void)
++{
++    lockPin[0] = '\0';
++    lockType = eLockPin;
++    messagesLock = false;
++    File file = fileSystem.open(lockConfigFile, "r");
++    if (file) {
++        char buf[maxTextLength + 16] = {};
++        file.read((uint8_t *)buf, sizeof(buf) - 1);
++        file.close();
++        char *nl = strchr(buf, '\n');
++        if (nl) {
++            *nl = '\0';
++            char *flags = nl + 1;
++            char *nl2 = strchr(flags, '\n');
++            // older files have no type: PIN
++            LockType type = nl2 && (nl2[1] == eLockText || nl2[1] == eLockSwipe) ? (LockType)nl2[1] : eLockPin;
++            if (validLockPassword(buf, type)) {
++                lv_snprintf(lockPin, sizeof(lockPin), "%s", buf);
++                lockType = type;
++                messagesLock = flags[0] == '1';
++                return;
++            }
++        }
++        ILOG_WARN("ignoring invalid %s", lockConfigFile);
++    } else if (db.uiConfig.pin_code) {
++        lv_snprintf(lockPin, sizeof(lockPin), "%06d", db.uiConfig.pin_code); // set by older firmware
++    }
++}
++
++bool TFTView_320x240::saveLockConfig(const char *pin, bool lockMessages, char type)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(lockConfigFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", lockConfigFile);
++        return false;
++    }
++    char buf[maxTextLength + 16];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%s\n%c\n%c\n", pin, lockMessages ? '1' : '0', type);
++    bool ok = file.write((const uint8_t *)buf, len) == len;
++    file.close();
++    if (ok) {
++        lv_snprintf(lockPin, sizeof(lockPin), "%s", pin);
++        messagesLock = lockMessages;
++        lockType = (LockType)type;
++    }
++    return ok;
++}
++
++void TFTView_320x240::updateLockLabel(void)
++{
++    char buf[48];
++    lv_snprintf(buf, sizeof(buf), _("Lock: %s/%s/%s"), db.uiConfig.screen_lock ? _("on") : _("off"),
++                db.uiConfig.settings_lock ? _("on") : _("off"), messagesLock ? _("on") : _("off"));
++    lv_label_set_text(objects.basic_settings_screen_lock_label, buf);
++}
++
++// lock type triangle (like the auto-rotate control of Finite Groups in number-theory-browser-tools):
++// an equilateral triangle with a corner for each type and a knob in the selected one
++static const LockType lockTypeCorners[] = {eLockSwipe, eLockPin, eLockText};
++static lv_point_t lockTypeCornerPos[3]; // top, bottom left, bottom right; set for the panel width
++constexpr int32_t lockTypeKnobSize = 22;
++static lv_obj_t *lockTypeKnob = nullptr;
++
++static int lockTypeCorner(LockType type)
++{
++    return std::find(lockTypeCorners, lockTypeCorners + 3, type) - lockTypeCorners;
++}
++
++static void moveLockTypeKnob(LockType type)
++{
++    int corner = lockTypeCorner(type);
++    int32_t x = lockTypeCornerPos[corner].x - lockTypeKnobSize / 2, y = lockTypeCornerPos[corner].y - lockTypeKnobSize / 2;
++    if (!lv_obj_is_visible(lockTypeKnob)) {
++        lv_obj_set_pos(lockTypeKnob, x, y);
++        return;
++    }
++    auto slide = [](lv_anim_exec_xcb_t exec, int32_t from, int32_t to) {
++        lv_anim_t a;
++        lv_anim_init(&a);
++        lv_anim_set_var(&a, lockTypeKnob);
++        lv_anim_set_exec_cb(&a, exec);
++        lv_anim_set_values(&a, from, to);
++        lv_anim_set_duration(&a, 200);
++        lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
++        lv_anim_start(&a);
++    };
++    slide([](void *obj, int32_t v) { lv_obj_set_x((lv_obj_t *)obj, v); }, lv_obj_get_x(lockTypeKnob), x);
++    slide([](void *obj, int32_t v) { lv_obj_set_y((lv_obj_t *)obj, v); }, lv_obj_get_y(lockTypeKnob), y);
++}
++
++static void drawLockTypeTriangle(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(obj, &a);
++    lv_draw_triangle_dsc_t triangle;
++    lv_draw_triangle_dsc_init(&triangle);
++    for (int i = 0; i < 3; i++) {
++        triangle.p[i].x = a.x1 + lockTypeCornerPos[i].x;
++        triangle.p[i].y = a.y1 + lockTypeCornerPos[i].y;
++    }
++    triangle.color = lv_color_hex(0xffb4b4b4);
++    triangle.opa = LV_OPA_COVER;
++    lv_draw_triangle(layer, &triangle);
++    lv_draw_line_dsc_t line;
++    lv_draw_line_dsc_init(&line);
++    line.color = lv_color_hex(0xff606060);
++    line.width = 2;
++    line.round_start = 1;
++    line.round_end = 1;
++    for (int i = 0; i < 3; i++) {
++        line.p1 = triangle.p[i];
++        line.p2 = triangle.p[(i + 1) % 3];
++        lv_draw_line(layer, &line);
++    }
++}
++
++/**
++ * @brief lock type triangle: a tap picks the nearest corner, Enter (or a trackball click) the next
++ *        one, the left and right keys the previous or next one
++ */
++static void lockTypeEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    int current = lockTypeCorner(lockTypeChoice);
++    int next = -1;
++    switch (lv_event_get_code(e)) {
++    case LV_EVENT_DRAW_MAIN:
++        drawLockTypeTriangle(e);
++        return;
++    case LV_EVENT_CLICKED:
++        if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER) {
++            lv_point_t p;
++            lv_indev_get_point(lv_indev_active(), &p);
++            lv_area_t a;
++            lv_obj_get_coords(obj, &a);
++            int32_t nearest = INT32_MAX;
++            for (int i = 0; i < 3; i++) {
++                int32_t dx = p.x - a.x1 - lockTypeCornerPos[i].x, dy = p.y - a.y1 - lockTypeCornerPos[i].y;
++                if (dx * dx + dy * dy < nearest) {
++                    nearest = dx * dx + dy * dy;
++                    next = i;
++                }
++            }
++        } else {
++            next = (current + 1) % 3;
++        }
++        break;
++    case LV_EVENT_KEY: {
++        uint32_t key = lv_event_get_key(e);
++        if (key == LV_KEY_LEFT)
++            next = (current + 2) % 3;
++        else if (key == LV_KEY_RIGHT)
++            next = (current + 1) % 3;
++        break;
++    }
++    default:
++        return;
++    }
++    if (next >= 0 && next != current) {
++        lockTypeChoice = lockTypeCorners[next];
++        lv_obj_send_event(obj, LV_EVENT_VALUE_CHANGED, NULL);
++    }
++}
++
++static void updatePatternButton(void)
++{
++    bool set = *lv_textarea_get_text(objects.settings_screen_lock_password_textarea);
++    lv_label_set_text(lv_obj_get_child(lockPatternButton, 0), set ? _("Change pattern") : _("Set pattern"));
++}
++
++/**
++ * @brief set up the lock settings for a PIN, a text password (both in the password field) or a swipe
++ *        pattern (set up on its own page, the field is hidden and holds the pattern's dots)
++ */
++static void applyLockType(LockType type)
++{
++    lockTypeChoice = type;
++    lockPinFirst[0] = '\0';
++    moveLockTypeKnob(type);
++    bool textMode = type == eLockText, swipe = type == eLockSwipe;
++    lv_obj_t *ta = objects.settings_screen_lock_password_textarea;
++    lv_textarea_set_accepted_chars(ta, swipe ? "123456789" : textMode ? printableChars() : "0123456789");
++    lv_textarea_set_max_length(ta, swipe ? 9 : textMode ? maxTextLength : maxPinLength);
++    lv_textarea_set_placeholder_text(ta, textMode ? _("password") : "PIN");
++    if (lockPasswordLabel)
++        lv_label_set_text(lockPasswordLabel, swipe ? _("Pattern") : textMode ? _("Password") : _("Lock PIN"));
++    lv_textarea_set_text(ta, type == lockType ? lockPin : "");
++    for (lv_obj_t *obj : {ta, objects.keyboard_button_7}) {
++        if (swipe)
++            lv_obj_set_hidden(obj, true);
++        else
++            lv_obj_set_hidden(obj, false);
++    }
++    if (swipe)
++        lv_obj_set_hidden(lockPatternButton, false);
++    else
++        lv_obj_set_hidden(lockPatternButton, true);
++    updatePatternButton();
++    lv_obj_set_hidden(pinKeyboard, true);
++    lv_obj_set_hidden(objects.keyboard, true);
++}
++
++static void styleLockSwitch(lv_obj_t *obj)
++{
++    lv_obj_set_style_bg_color(obj, lv_color_hex(0xffb4b4b4), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(obj, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(obj, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(obj, lv_color_hex(0xffffffff), LV_PART_KNOB | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(obj, lv_color_hex(0xff67ea94), LV_PART_INDICATOR | LV_STATE_CHECKED);
++    lv_obj_set_style_bg_color(obj, lv_color_hex(0xff67ea94), LV_PART_INDICATOR | LV_STATE_PRESSED);
++}
++
++static lv_obj_t *createLockScreenButton(lv_obj_t *parent, int32_t w, int32_t h, const char *text)
++{
++    lv_obj_t *btn = lv_button_create(parent);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_radius(btn, h / 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    return btn;
++}
++
++static void colorLockScreenButton(lv_obj_t *btn)
++{
++    lv_color_t color = lv_obj_get_style_border_color(objects.screen_lock_button_matrix, LV_PART_ITEMS);
++    lv_obj_set_style_border_color(btn, color, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, color, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_font(btn, lv_obj_get_style_text_font(objects.screen_lock_button_matrix, LV_PART_ITEMS),
++                               LV_PART_MAIN | LV_STATE_DEFAULT);
++}
++
++static void copyKeyboardStyle(lv_obj_t *kb)
++{
++    lv_obj_set_style_bg_color(kb, lv_obj_get_style_bg_color(objects.keyboard, LV_PART_MAIN), LV_PART_MAIN);
++    lv_obj_set_style_text_color(kb, lv_obj_get_style_text_color(objects.keyboard, LV_PART_MAIN), LV_PART_MAIN);
++    lv_obj_set_style_text_font(kb, lv_obj_get_style_text_font(objects.keyboard, LV_PART_MAIN), LV_PART_MAIN);
++}
++
++/**
++ * @brief lock screen keypad with an OK key (the PIN length is not fixed), lock screen widgets for a
++ *        text password, a cancel button for the settings and messages lock, the lock settings rows
++ *        and a digits-only keyboard for the PIN field in the lock settings
++ */
++void TFTView_320x240::createPinKeypads(void)
++{
++    static const char *lockKeypadMap[] = {"1", "2", "3", "\n", "4", "5", "6", "\n", "7", "8", "9", "\n", "Del", "0", "OK", ""};
++    lv_buttonmatrix_set_map(objects.screen_lock_button_matrix, lockKeypadMap);
++
++    // text password: field that takes the keyboard input, on-screen keyboard button and OK
++    lockTextBox = lv_obj_create(objects.lock_screen);
++    lv_obj_remove_style_all(lockTextBox);
++    lv_obj_set_size(lockTextBox, LV_PCT(100), LV_PCT(100));
++    lv_obj_set_clickable(lockTextBox, false);
++    lv_obj_set_scrollable(lockTextBox, false);
++    lv_obj_set_hidden(lockTextBox, true);
++    lockTextTitle = lv_label_create(lockTextBox);
++    lv_obj_align(lockTextTitle, LV_ALIGN_TOP_MID, 0, 18);
++    lv_obj_set_style_text_color(lockTextTitle, lv_obj_get_style_text_color(objects.lock_screen_digits_label, LV_PART_MAIN),
++                                LV_PART_MAIN);
++    lockTextArea = lv_textarea_create(lockTextBox);
++    lv_textarea_set_one_line(lockTextArea, true);
++    lv_textarea_set_password_mode(lockTextArea, true);
++    lv_textarea_set_password_bullet(lockTextArea, "*");
++    lv_textarea_set_accepted_chars(lockTextArea, printableChars());
++    lv_textarea_set_max_length(lockTextArea, maxTextLength);
++    lv_obj_set_size(lockTextArea, 200, 38);
++    lv_obj_align(lockTextArea, LV_ALIGN_TOP_MID, -22, 46);
++    lv_obj_add_event_cb(lockTextArea, ui_event_lock_text, LV_EVENT_READY, (void *)0);
++    lv_obj_add_event_cb(lockTextArea, ui_event_lock_text, LV_EVENT_KEY, (void *)0);
++    lv_obj_t *keyboardButton = lv_button_create(lockTextBox);
++    lv_obj_set_size(keyboardButton, 38, 38);
++    lv_obj_align(keyboardButton, LV_ALIGN_TOP_MID, 102, 46);
++    lv_obj_set_style_bg_color(keyboardButton, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_image_src(keyboardButton, &img_keyboard_image, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_image_recolor(keyboardButton, lv_color_hex(0xff373737), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_image_recolor_opa(keyboardButton, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(keyboardButton, ui_event_lock_text, LV_EVENT_CLICKED, (void *)1);
++    lv_obj_t *okButton = createLockScreenButton(lockTextBox, 100, 36, "OK");
++    lv_obj_align(okButton, LV_ALIGN_TOP_MID, 0, 92);
++    lv_obj_add_event_cb(okButton, ui_event_lock_text, LV_EVENT_CLICKED, (void *)2);
++
++    lockCancelButton = createLockScreenButton(objects.lock_screen, 40, 40, "X");
++    lv_obj_align(lockCancelButton, LV_ALIGN_TOP_RIGHT, -6, 6);
++    lv_obj_add_event_cb(lockCancelButton, ui_event_lock_cancel_button, LV_EVENT_CLICKED, NULL);
++
++    lockTextKeyboard = lv_keyboard_create(objects.lock_screen);
++    lv_obj_set_size(lockTextKeyboard, LV_PCT(100), LV_PCT(45));
++    lv_obj_align(lockTextKeyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
++    lv_keyboard_set_popovers(lockTextKeyboard, false);
++    lv_keyboard_set_textarea(lockTextKeyboard, lockTextArea);
++    copyKeyboardStyle(lockTextKeyboard);
++    lv_obj_set_hidden(lockTextKeyboard, true);
++    lv_obj_add_event_cb(lockTextKeyboard, ui_event_lock_text, LV_EVENT_CANCEL, (void *)3);
++    // lock settings: rows for screen, settings and messages lock, the lock type and the password
++    lv_obj_t *panel = objects.settings_screen_lock_panel;
++    lv_obj_set_y(panel, 4);
++    lv_obj_set_height(panel, 232);
++    lv_obj_t *messagesLabel = lv_label_create(panel);
++    lv_label_set_text(messagesLabel, _("Messages Lock"));
++    messagesLockSwitch = lv_switch_create(panel);
++    lv_obj_set_size(messagesLockSwitch, 50, 25);
++    styleLockSwitch(messagesLockSwitch);
++    lv_obj_t *typeLabel = lv_label_create(panel);
++    lv_label_set_text(typeLabel, _("Lock Type"));
++
++    // lock type: a triangle as wide as the panel (which scrolls for it), below its label
++    lv_obj_update_layout(panel);
++    constexpr int32_t typeMargin = 14; // room for the knob around the corners
++    int32_t typeW = lv_obj_get_content_width(panel);
++    int32_t typeSide = typeW - 2 * typeMargin, typeH = typeSide * 866 / 1000 + 2 * typeMargin;
++    lockTypeCornerPos[0] = {typeW / 2, typeMargin};
++    lockTypeCornerPos[1] = {typeMargin, typeH - typeMargin};
++    lockTypeCornerPos[2] = {typeW - typeMargin, typeH - typeMargin};
++    lockTypeToggle = lv_obj_create(panel);
++    lv_obj_remove_style_all(lockTypeToggle);
++    lv_obj_set_size(lockTypeToggle, typeW, typeH);
++    lv_obj_set_scrollable(lockTypeToggle, false);
++    lv_obj_set_style_radius(lockTypeToggle, 8, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(lockTypeToggle, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(lockTypeToggle, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    if (lv_group_get_default())
++        lv_group_add_obj(lv_group_get_default(), lockTypeToggle);
++    lv_obj_add_event_cb(lockTypeToggle, lockTypeEvent, LV_EVENT_ALL, NULL);
++    lv_obj_add_event_cb(lockTypeToggle, ui_event_lock_type, LV_EVENT_VALUE_CHANGED, NULL);
++    // the names inside the triangle: swipe in the middle, PIN and text in the bottom corners
++    struct {
++        const char *text;
++        int32_t x, y, w;
++        lv_text_align_t align;
++    } cornerNames[] = {{"SWIPE", typeW / 4, typeH / 2 - 4, typeW / 2, LV_TEXT_ALIGN_CENTER},
++                       {"PIN", typeMargin + 30, typeH - typeMargin - 34, 70, LV_TEXT_ALIGN_LEFT},
++                       {"TEXT", typeW - typeMargin - 100, typeH - typeMargin - 34, 70, LV_TEXT_ALIGN_RIGHT}};
++    for (auto &name : cornerNames) {
++        lv_obj_t *label = lv_label_create(lockTypeToggle);
++        lv_label_set_text(label, name.text);
++        lv_obj_set_pos(label, name.x, name.y);
++        lv_obj_set_width(label, name.w);
++        lv_obj_set_style_text_align(label, name.align, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_font(label, &ui_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(label, lv_color_hex(0xff303030), LV_PART_MAIN | LV_STATE_DEFAULT);
++    }
++    lockTypeKnob = lv_obj_create(lockTypeToggle);
++    lv_obj_remove_style_all(lockTypeKnob);
++    lv_obj_set_size(lockTypeKnob, lockTypeKnobSize, lockTypeKnobSize);
++    lv_obj_set_clickable(lockTypeKnob, false);
++    lv_obj_set_style_radius(lockTypeKnob, LV_RADIUS_CIRCLE, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(lockTypeKnob, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(lockTypeKnob, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(lockTypeKnob, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(lockTypeKnob, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    // swipe: the pattern is set up on its own page instead of typed into the password field
++    lockPatternButton = lv_button_create(panel);
++    lv_obj_set_size(lockPatternButton, 130, 30);
++    lv_obj_set_style_radius(lockPatternButton, 13, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(lockPatternButton, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(lockPatternButton, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(lockPatternButton, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(lockPatternButton, lv_color_hex(0xffb4b4b4), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(lockPatternButton, lv_color_hex(0xff303030), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_center(lv_label_create(lockPatternButton));
++    lv_obj_set_hidden(lockPatternButton, true);
++    lv_obj_add_event_cb(lockPatternButton, ui_event_lock_swipe, LV_EVENT_CLICKED, (void *)2);
++
++    // rows 32 apart; the triangle goes below the lock type label, and the password row and OK / Cancel
++    // after it
++    const int32_t rowStep = 32;
++    const int32_t typeY = 3 * rowStep + 24;
++    auto rowY = [&](int32_t row) { return row < 4 ? row * rowStep : typeY + typeH + 8 + (row - 4) * 40; };
++    for (uint32_t i = 0; i < lv_obj_get_child_count(panel); i++) {
++        lv_obj_t *child = lv_obj_get_child(panel, i);
++        int32_t row = -1;
++        if (child == objects.settings_screen_lock_switch)
++            row = 0;
++        else if (child == objects.settings_settings_lock_switch)
++            row = 1;
++        else if (child == messagesLockSwitch || child == lockTypeToggle)
++            row = child == messagesLockSwitch ? 2 : 3;
++        else if (child == objects.settings_screen_lock_password_textarea || child == objects.keyboard_button_7 ||
++                 child == lockPatternButton)
++            row = 4;
++        if (row >= 0) {
++            lv_obj_set_style_align(child, LV_ALIGN_TOP_RIGHT, LV_PART_MAIN);
++            lv_obj_set_y(child, child == lockTypeToggle ? typeY : rowY(row));
++            if (child == messagesLockSwitch)
++                lv_obj_set_x(child, 5);
++            continue;
++        }
++        if (!lv_obj_check_type(child, &lv_label_class))
++            continue;
++        const char *text = lv_label_get_text(child);
++        if (strcmp(text, _("Screen Lock")) == 0)
++            row = 0;
++        else if (strcmp(text, _("Settings Lock")) == 0)
++            row = 1;
++        else if (child == messagesLabel)
++            row = 2;
++        else if (child == typeLabel)
++            row = 3;
++        else if (strcmp(text, _("Lock PIN")) == 0) {
++            lockPasswordLabel = child;
++            row = 4;
++        }
++        if (row >= 0)
++            lv_obj_set_pos(child, 0, rowY(row) + 3);
++    }
++
++    lv_obj_set_scrollable(panel, true);
++    lv_obj_set_scroll_dir(panel, LV_DIR_VER);
++
++    static const char *pinKeyboardMap[] = {"1", "2", "3", LV_SYMBOL_BACKSPACE, "\n", "4", "5", "6", LV_SYMBOL_OK, "\n",
++                                           "7", "8", "9", "0",                 ""};
++    constexpr auto k = (lv_buttonmatrix_ctrl_t)1, ok = (lv_buttonmatrix_ctrl_t)(LV_KEYBOARD_CTRL_BUTTON_FLAGS | 1);
++    static const lv_buttonmatrix_ctrl_t pinKeyboardCtrl[] = {k, k, k, k, k, k, k, ok, k, k, k, k};
++    pinKeyboard = lv_keyboard_create(objects.main_screen);
++    lv_keyboard_set_map(pinKeyboard, LV_KEYBOARD_MODE_USER_1, pinKeyboardMap, pinKeyboardCtrl);
++    lv_keyboard_set_mode(pinKeyboard, LV_KEYBOARD_MODE_USER_1);
++    lv_keyboard_set_popovers(pinKeyboard, false);
++    lv_obj_set_size(pinKeyboard, LV_PCT(70), LV_PCT(45));
++    copyKeyboardStyle(pinKeyboard);
++    lv_obj_set_hidden(pinKeyboard, true);
++    lv_obj_add_event_cb(pinKeyboard, ui_event_pin_keyboard, LV_EVENT_READY, NULL);
++
++    // T-Deck keyboard in the PIN field: the letters with a digit printed on them type that digit, as in
++    // the number fields (the field itself only takes digits, so it ignored the letter)
++    lv_obj_add_event_cb(
++        objects.settings_screen_lock_password_textarea,
++        [](lv_event_t *e) {
++            char digit = lockTypeChoice == eLockPin ? currencyKeyDigit(lv_event_get_key(e)) : 0;
++            if (digit && digit != '.')
++                lv_textarea_add_char(objects.settings_screen_lock_password_textarea, digit);
++        },
++        LV_EVENT_KEY, NULL);
++
++    createSwipeLock();
++    applyLockType(eLockPin);
++}
++
++// swipe pattern widget: 3x3 dots joined by swiping over them, or typed as 1-9 or with the T-Deck letters
++// w e r / s d f / z x c (Backspace removes the last dot); it sends LV_EVENT_READY when a pattern is
++// finished (finger lifted or Enter) and LV_EVENT_CANCEL on Esc
++struct SwipePattern {
++    char dots[10];     // the dots joined so far, as digits 1-9
++    lv_point_t finger; // relative to the widget while swiping, x < 0 otherwise
++    bool error;        // shown in red after a wrong pattern, until the next one starts
++};
++static SwipePattern lockSwipe, setupSwipe;
++
++static SwipePattern *swipeState(lv_obj_t *obj)
++{
++    return (SwipePattern *)lv_obj_get_user_data(obj);
++}
++
++static void clearSwipePattern(lv_obj_t *obj)
++{
++    SwipePattern *s = swipeState(obj);
++    s->dots[0] = '\0';
++    s->finger.x = -1;
++    s->error = false;
++    lv_obj_invalidate(obj);
++}
++
++static void showSwipeError(lv_obj_t *obj)
++{
++    swipeState(obj)->error = true;
++    lv_obj_invalidate(obj);
++}
++
++static lv_point_t swipeDotPos(lv_obj_t *obj, int dot)
++{
++    int32_t size = lv_obj_get_width(obj);
++    return {(dot % 3 * 2 + 1) * size / 6, (dot / 3 * 2 + 1) * size / 6};
++}
++
++static void addSwipeDot(lv_obj_t *obj, int dot)
++{
++    SwipePattern *s = swipeState(obj);
++    size_t len = strlen(s->dots);
++    if (strchr(s->dots, '1' + dot) || len >= 9)
++        return;
++    // like Android, a dot passed over on the way to the next one is joined too
++    if (len) {
++        int last = s->dots[len - 1] - '1';
++        int rows = last / 3 + dot / 3, cols = last % 3 + dot % 3;
++        if (rows % 2 == 0 && cols % 2 == 0 && !strchr(s->dots, '1' + rows / 2 * 3 + cols / 2))
++            s->dots[len++] = '1' + rows / 2 * 3 + cols / 2;
++    }
++    s->dots[len++] = '1' + dot;
++    s->dots[len] = '\0';
++}
++
++static void drawSwipePattern(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    SwipePattern *s = swipeState(obj);
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(obj, &a);
++    int32_t size = lv_obj_get_width(obj);
++    lv_color_t color = s->error ? lv_color_hex(0xffe53935) : lv_obj_get_style_text_color(obj, LV_PART_MAIN);
++    auto at = [&](int dot) {
++        lv_point_t p = swipeDotPos(obj, dot);
++        return lv_point_precise_t{a.x1 + p.x, a.y1 + p.y};
++    };
++
++    lv_draw_line_dsc_t line;
++    lv_draw_line_dsc_init(&line);
++    line.color = color;
++    line.width = size / 30;
++    line.round_start = 1;
++    line.round_end = 1;
++    size_t len = strlen(s->dots);
++    for (size_t i = 0; i + 1 < len; i++) {
++        line.p1 = at(s->dots[i] - '1');
++        line.p2 = at(s->dots[i + 1] - '1');
++        lv_draw_line(layer, &line);
++    }
++    if (len && s->finger.x >= 0) {
++        line.p1 = at(s->dots[len - 1] - '1');
++        line.p2 = {a.x1 + s->finger.x, a.y1 + s->finger.y};
++        lv_draw_line(layer, &line);
++    }
++
++    lv_draw_rect_dsc_t dot;
++    lv_draw_rect_dsc_init(&dot);
++    dot.radius = LV_RADIUS_CIRCLE;
++    dot.bg_color = color;
++    dot.bg_opa = LV_OPA_COVER;
++    for (int i = 0; i < 9; i++) {
++        int32_t r = strchr(s->dots, '1' + i) ? size / 16 : size / 40;
++        lv_point_precise_t p = at(i);
++        lv_area_t area = {(int32_t)p.x - r, (int32_t)p.y - r, (int32_t)p.x + r, (int32_t)p.y + r};
++        lv_draw_rect(layer, &dot, &area);
++    }
++}
++
++static void swipePatternEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    SwipePattern *s = swipeState(obj);
++    bool pointer = lv_indev_active() && lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER;
++    switch (lv_event_get_code(e)) {
++    case LV_EVENT_PRESSED:
++        if (!pointer)
++            break; // Enter on a keyboard presses too
++        clearSwipePattern(obj);
++        [[fallthrough]];
++    case LV_EVENT_PRESSING: {
++        if (!pointer)
++            break;
++        lv_point_t p;
++        lv_indev_get_point(lv_indev_active(), &p);
++        lv_area_t a;
++        lv_obj_get_coords(obj, &a);
++        s->finger = {p.x - a.x1, p.y - a.y1};
++        int32_t reach = lv_obj_get_width(obj) / 8;
++        for (int dot = 0; dot < 9; dot++) {
++            lv_point_t d = swipeDotPos(obj, dot);
++            int32_t dx = d.x - s->finger.x, dy = d.y - s->finger.y;
++            if (dx * dx + dy * dy <= reach * reach)
++                addSwipeDot(obj, dot);
++        }
++        lv_obj_invalidate(obj);
++        break;
++    }
++    case LV_EVENT_RELEASED:
++    case LV_EVENT_PRESS_LOST:
++        if (!pointer)
++            break;
++        s->finger.x = -1;
++        lv_obj_invalidate(obj);
++        if (s->dots[0])
++            lv_obj_send_event(obj, LV_EVENT_READY, NULL);
++        break;
++    case LV_EVENT_KEY: {
++        uint32_t key = lv_event_get_key(e);
++        static const char letters[] = "wersdfzxc";
++        if (key >= 'A' && key <= 'Z')
++            key += 'a' - 'A';
++        const char *letter = key && key < 128 ? strchr(letters, (int)key) : nullptr;
++        int dot = key >= '1' && key <= '9' ? key - '1' : letter ? letter - letters : -1;
++        if (dot >= 0) {
++            if (s->error)
++                clearSwipePattern(obj);
++            addSwipeDot(obj, dot);
++        } else if (key == LV_KEY_BACKSPACE) {
++            size_t len = strlen(s->dots);
++            if (len)
++                s->dots[len - 1] = '\0';
++            s->error = false;
++        } else if (key == LV_KEY_ENTER) {
++            if (s->dots[0])
++                lv_obj_send_event(obj, LV_EVENT_READY, NULL);
++        } else if (key == LV_KEY_ESC) {
++            lv_obj_send_event(obj, LV_EVENT_CANCEL, NULL);
++        }
++        lv_obj_invalidate(obj);
++        break;
++    }
++    case LV_EVENT_DRAW_MAIN:
++        drawSwipePattern(e);
++        break;
++    default:
++        break;
++    }
++}
++
++static lv_obj_t *createSwipePattern(lv_obj_t *parent, int32_t size, SwipePattern *state)
++{
++    lv_obj_t *obj = lv_obj_create(parent);
++    lv_obj_remove_style_all(obj);
++    lv_obj_set_size(obj, size, size);
++    lv_obj_set_scrollable(obj, false);
++    lv_obj_set_scroll_chain(obj, false);
++    lv_obj_set_gesture_bubble(obj, false);
++    lv_obj_set_style_radius(obj, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(obj, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(obj, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_user_data(obj, state);
++    state->finger.x = -1;
++    lv_obj_add_event_cb(obj, swipePatternEvent, LV_EVENT_ALL, NULL);
++    if (lv_group_get_default())
++        lv_group_add_obj(lv_group_get_default(), obj);
++    return obj;
++}
++
++static void openSwipeSetup(void)
++{
++    swipeSetupFirst[0] = '\0';
++    clearSwipePattern(swipeSetupPattern);
++    lv_label_set_text(swipeSetupTitle, _("Draw an unlock pattern"));
++    lv_obj_set_style_text_color(swipeSetupPattern, lv_obj_get_style_text_color(swipeSetupTitle, LV_PART_MAIN),
++                                LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_hidden(swipeSetupPanel, false);
++    lv_obj_move_foreground(swipeSetupPanel);
++    lv_group_focus_obj(swipeSetupPattern);
++}
++
++static void closeSwipeSetup(void)
++{
++    lv_obj_set_hidden(swipeSetupPanel, true);
++    lv_group_focus_obj(lockPatternButton);
++}
++
++/**
++ * @brief swipe pattern widgets: the pattern on the lock screen, and the page of the lock settings to
++ *        set up a pattern, which is drawn twice
++ */
++void TFTView_320x240::createSwipeLock(void)
++{
++    lockSwipeBox = lv_obj_create(objects.lock_screen);
++    lv_obj_remove_style_all(lockSwipeBox);
++    lv_obj_set_size(lockSwipeBox, LV_PCT(100), LV_PCT(100));
++    lv_obj_set_clickable(lockSwipeBox, false);
++    lv_obj_set_scrollable(lockSwipeBox, false);
++    lv_obj_set_hidden(lockSwipeBox, true);
++    lockSwipeTitle = lv_label_create(lockSwipeBox);
++    lv_obj_align(lockSwipeTitle, LV_ALIGN_TOP_MID, 0, 8);
++    lv_obj_set_style_text_color(lockSwipeTitle, lv_obj_get_style_text_color(objects.lock_screen_digits_label, LV_PART_MAIN),
++                                LV_PART_MAIN);
++    lockSwipePattern = createSwipePattern(lockSwipeBox, 200, &lockSwipe);
++    lv_obj_align(lockSwipePattern, LV_ALIGN_TOP_MID, 0, 34);
++    lv_obj_add_event_cb(lockSwipePattern, ui_event_lock_swipe, LV_EVENT_READY, (void *)0);
++    lv_obj_add_event_cb(lockSwipePattern, ui_event_lock_swipe, LV_EVENT_CANCEL, (void *)0);
++
++    lv_obj_t *panel = swipeSetupPanel = lv_obj_create(objects.main_screen);
++    lv_obj_set_pos(panel, 0, 0);
++    lv_obj_set_size(panel, LV_PCT(100), LV_PCT(100));
++    add_style_settings_panel_style(panel);
++    lv_obj_set_style_radius(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scrollable(panel, false);
++    lv_obj_set_hidden(panel, true);
++    swipeSetupTitle = lv_label_create(panel);
++    lv_obj_set_pos(swipeSetupTitle, 10, 20);
++    lv_obj_set_width(swipeSetupTitle, 96);
++    lv_label_set_long_mode(swipeSetupTitle, LV_LABEL_LONG_WRAP);
++    swipeSetupPattern = createSwipePattern(panel, 200, &setupSwipe);
++    lv_obj_align(swipeSetupPattern, LV_ALIGN_RIGHT_MID, -10, 0);
++    lv_obj_add_event_cb(swipeSetupPattern, ui_event_lock_swipe, LV_EVENT_READY, (void *)1);
++    lv_obj_add_event_cb(swipeSetupPattern, ui_event_lock_swipe, LV_EVENT_CANCEL, (void *)1);
++    lv_obj_t *cancel = lv_button_create(panel);
++    lv_obj_set_size(cancel, 90, 34);
++    lv_obj_align(cancel, LV_ALIGN_BOTTOM_LEFT, 10, -14);
++    lv_obj_set_style_radius(cancel, 13, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(cancel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(cancel, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(cancel, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(cancel, lv_color_hex(0xffb4b4b4), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(cancel, lv_color_hex(0xff303030), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_t *label = lv_label_create(cancel);
++    lv_label_set_text(label, _("Cancel"));
++    lv_obj_center(label);
++    lv_obj_add_event_cb(cancel, ui_event_lock_swipe, LV_EVENT_CLICKED, (void *)3);
++}
++
++/**
++ * @brief swipe pattern events (user data): 0 = pattern on the lock screen, 1 = pattern on the setup
++ *        page, 2 = "Set pattern" in the lock settings, 3 = cancel on the setup page
++ */
++void TFTView_320x240::ui_event_lock_swipe(lv_event_t *e)
++{
++    bool cancel = lv_event_get_code(e) == LV_EVENT_CANCEL;
++    switch ((uintptr_t)lv_event_get_user_data(e)) {
++    case 0:
++        if (cancel) {
++            pinKeyPressed('X');
++        } else if (!tryUnlock(lockSwipe.dots)) {
++            showSwipeError(lockSwipePattern);
++            lv_label_set_text(lockSwipeTitle, _("wrong pattern"));
++        }
++        break;
++    case 1: {
++        const char *dots = setupSwipe.dots;
++        if (cancel) {
++            closeSwipeSetup();
++        } else if (strlen(dots) < 4) {
++            swipeSetupFirst[0] = '\0';
++            showSwipeError(swipeSetupPattern);
++            lv_label_set_text(swipeSetupTitle, _("Connect at least 4 dots"));
++        } else if (!swipeSetupFirst[0]) {
++            strcpy(swipeSetupFirst, dots);
++            clearSwipePattern(swipeSetupPattern);
++            lv_label_set_text(swipeSetupTitle, _("Draw the pattern again to confirm"));
++        } else if (strcmp(swipeSetupFirst, dots) != 0) {
++            swipeSetupFirst[0] = '\0';
++            showSwipeError(swipeSetupPattern);
++            lv_label_set_text(swipeSetupTitle, _("Patterns don't match, draw a new one"));
++        } else {
++            lv_textarea_set_text(objects.settings_screen_lock_password_textarea, dots);
++            updatePatternButton();
++            closeSwipeSetup();
++        }
++        break;
++    }
++    case 2:
++        openSwipeSetup();
++        break;
++    case 3:
++        closeSwipeSetup();
++        break;
++    default:
++        break;
++    }
++}
++
++void TFTView_320x240::showPinKeyboard(void)
++{
++    lv_obj_t *textArea = objects.settings_screen_lock_password_textarea;
++    if (!lv_obj_is_hidden(pinKeyboard)) {
++        lv_obj_set_hidden(pinKeyboard, true);
++        return;
++    }
++    lv_obj_set_hidden(objects.keyboard, true);
++    lv_obj_set_hidden(pinKeyboard, false);
++    lv_obj_update_layout(pinKeyboard);
++
++    // above the PIN field if there's room, otherwise below it
++    lv_area_t text_coords;
++    lv_obj_get_coords(textArea, &text_coords);
++    int32_t kb_h = lv_obj_get_height(pinKeyboard);
++    int32_t y = text_coords.y1 - kb_h - 2 >= 0 ? text_coords.y1 - kb_h - 2 : text_coords.y2 + 3;
++    lv_obj_align(pinKeyboard, LV_ALIGN_TOP_MID, 0, y);
++    lv_obj_move_foreground(pinKeyboard);
++
++    lv_keyboard_set_textarea(pinKeyboard, textArea);
++    lv_group_focus_obj(textArea);
++}
++
++void TFTView_320x240::ui_event_pin_keyboard(lv_event_t *e)
++{
++    lv_obj_set_hidden(pinKeyboard, true);
++}
++
++void TFTView_320x240::ui_event_lock_type(lv_event_t *e)
++{
++    applyLockType(lockTypeChoice);
++}
++
++void TFTView_320x240::ui_event_lock_cancel_button(lv_event_t *e)
++{
++    pinKeyPressed('X');
++}
++
++/**
++ * @brief events of the text password widgets on the lock screen (user data: 0 = field,
++ *        1 = keyboard button, 2 = OK, 3 = on-screen keyboard)
++ */
++void TFTView_320x240::ui_event_lock_text(lv_event_t *e)
++{
++    if (lv_scr_act() != objects.lock_screen)
++        return;
++    lv_event_code_t event_code = lv_event_get_code(e);
++    switch ((unsigned long)lv_event_get_user_data(e)) {
++    case 0:
++        if (event_code == LV_EVENT_KEY) {
++            if (lv_event_get_key(e) == LV_KEY_ESC)
++                pinKeyPressed('X');
++            return;
++        }
++        [[fallthrough]]; // Enter or the on-screen keyboard's OK
++    case 2:
++        if (!tryUnlock(lv_textarea_get_text(lockTextArea))) {
++            lv_textarea_set_text(lockTextArea, "");
++            lv_label_set_text(lockTextTitle, _("wrong password"));
++        }
++        break;
++    case 1:
++        if (lv_obj_is_hidden(lockTextKeyboard))
++            lv_obj_set_hidden(lockTextKeyboard, false);
++        else
++            lv_obj_set_hidden(lockTextKeyboard, true);
++        lv_group_focus_obj(lockTextArea);
++        break;
++    case 3:
++        lv_obj_set_hidden(lockTextKeyboard, true);
++        break;
++    default:
++        break;
++    }
++}
++
++/**
++ * @brief unlock if the entered PIN or password is right, and continue to pending messages
++ */
++bool TFTView_320x240::tryUnlock(const char *entered)
++{
++    if (strcmp(entered, lockPin) != 0)
++        return false;
++    screenLocked = false;
++    lv_obj_set_hidden(objects.tab_page_basic_settings, false);
++    THIS->leaveLockScreen();
++    if (pendingMessages.panel) {
++        messagesUnlocking = true;
++        THIS->ui_set_active(pendingMessages.button, pendingMessages.panel, pendingMessages.topPanel);
++        messagesUnlocking = false;
++        pendingMessages = {};
++    }
++    return true;
++}
++
++/**
++ * @brief keyboard focus on the password field or the pattern of the lock screen, in the main buttons group the
++ *        lock screen uses (see ui_event_screen_focus_policy, which focuses the PIN keypad)
++ */
++static void focusLockInput(void)
++{
++    lv_obj_t *focus = lockType == eLockText ? lockTextArea : lockType == eLockSwipe ? lockSwipePattern : nullptr;
++    if (!focus || !groups.mainButtons)
++        return;
++    if (lv_obj_get_group(focus) != groups.mainButtons) {
++        lv_group_remove_obj(focus);
++        lv_group_add_obj(groups.mainButtons, focus);
++    }
++    lv_group_focus_obj(focus);
++    input_policy::InputContextState::instance().setFocusSemantic(lockType == eLockText ? input_policy::FocusSemantic::TextEdit
++                                                                                       : input_policy::FocusSemantic::ButtonMatrix);
++}
++
++static void resetLockScreen(void)
++{
++    showPinDigits(0);
++    lv_textarea_set_text(lockTextArea, "");
++    lv_label_set_text(lockTextTitle, _("enter password"));
++    lv_obj_set_hidden(lockTextKeyboard, true);
++    if (lockSwipePattern) {
++        clearSwipePattern(lockSwipePattern);
++        lv_label_set_text(lockSwipeTitle, _("draw pattern"));
++        lv_obj_set_hidden(lockSwipeBox, true);
++    }
++}
++
++/**
++ * @brief show the lock screen for a PIN, a text password or a swipe pattern; the keypad (see
++ *        ui_event_screen_focus_policy), the password field or the pattern takes the keyboard focus so that
++ *        keys don't end up in the hidden main screen
++ */
++void TFTView_320x240::showLockScreen(void)
++{
++    pinKeys = 0;
++    resetLockScreen();
++    lv_obj_t *pinWidgets[] = {objects.screen_lock_button_matrix, objects.lock_screen_digits_label};
++    for (lv_obj_t *obj : pinWidgets) {
++        if (lockType != eLockPin)
++            lv_obj_set_hidden(obj, true);
++        else
++            lv_obj_set_hidden(obj, false);
++    }
++    if (lockType == eLockText) {
++        lv_obj_set_hidden(lockTextBox, false);
++        colorLockScreenButton(lv_obj_get_child(lockTextBox, -1)); // OK
++    } else {
++        lv_obj_set_hidden(lockTextBox, true);
++    }
++    if (lockType == eLockSwipe) {
++        lv_obj_set_style_text_color(lockSwipePattern,
++                                    lv_obj_get_style_border_color(objects.screen_lock_button_matrix, LV_PART_ITEMS),
++                                    LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_hidden(lockSwipeBox, false);
++    }
++    // cancel only makes sense for the settings and messages lock; the screen lock has to be unlocked
++    if (screenLocked) {
++        lv_obj_set_hidden(lockCancelButton, true);
++    } else {
++        colorLockScreenButton(lockCancelButton);
++        lv_obj_set_hidden(lockCancelButton, false);
++    }
++    lv_obj_set_style_text_color(lockClock, lv_obj_get_style_text_color(objects.lock_screen_digits_label, LV_PART_MAIN),
++                                LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_move_foreground(lockClock);
++    lv_screen_load_anim(objects.lock_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
++    focusLockInput();
++}
++
++/**
++ * @brief Alt+C on the T-Deck keyboard (it sends 0x0C, which Ctrl+L also is in the simulator) locks the screen
++ *        from any screen: the lock screen comes up at once and wants the PIN, password or pattern again. Without
++ *        a screen lock the screen goes off, as with a long press on the settings button
++ */
++bool TFTView_320x240::lockKey(lv_indev_t *indev, uint32_t key)
++{
++    static const uint32_t lockScreenKey = 0x0C;
++    if (key != lockScreenKey)
++        return false;
++    lv_obj_t *screen = lv_screen_active();
++    if (!objects.main_screen || screen == objects.boot_screen || screen == objects.blank_screen ||
++        (screenLocked && screen == objects.lock_screen))
++        return true;
++    ILOG_DEBUG("screen locked by key");
++    if (!THIS->db.uiConfig.screen_lock || !lockPin[0]) {
++        screenLocked = true;
++        screenUnlockRequest = false;
++        return true;
++    }
++    pendingMessages = {}; // a settings or messages lock screen on now becomes the screen lock
++    screenLocked = true;
++    screenUnlockRequest = true; // the display stays on for the lock screen, and goes off after the timeout
++    THIS->showLockScreen();
++    return true;
++}
++
++void TFTView_320x240::leaveLockScreen(void)
++{
++    pinKeys = 0;
++    resetLockScreen();
++    for (lv_obj_t *obj : {lockTextArea, lockSwipePattern}) {
++        if (obj && lv_obj_get_group(obj) == groups.mainButtons)
++            lv_group_remove_obj(obj);
++    }
++    lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_FADE_IN, 100, 0, false);
++    if (lv_screen_active() == objects.main_screen)
++        restoreActivePanelFocus();
++    else
++        pendingFocusRestoreOnMainLoad = true;
++}
++
+ lv_obj_t *TFTView_320x240::activeSettingsPanel(void) const
+ {
+     switch (activeSettings) {
+@@ -4607,12 +5767,17 @@ void TFTView_320x240::ui_event_screen_focus_policy(lv_event_t *e)
+     };
+ 
+     applyButtonPolicy(objects.blank_screen_button, screen == objects.blank_screen);
+-    applyButtonPolicy(objects.screen_lock_button_matrix, screen == objects.lock_screen);
++    // the PIN keypad only for a PIN (the password field and the pattern are on the lock screen too)
++    applyButtonPolicy(objects.screen_lock_button_matrix, screen == objects.lock_screen && lockType == eLockPin);
+     if (screen == objects.lock_screen) {
+         THIS->setInputGroup(groups.mainButtons);
+-        lv_buttonmatrix_set_selected_button(objects.screen_lock_button_matrix, 0);
+-        lv_group_focus_obj(objects.screen_lock_button_matrix);
+-        input_policy::InputContextState::instance().setFocusSemantic(input_policy::FocusSemantic::ButtonMatrix);
++        if (lockType == eLockPin) {
++            lv_buttonmatrix_set_selected_button(objects.screen_lock_button_matrix, 0);
++            lv_group_focus_obj(objects.screen_lock_button_matrix);
++            input_policy::InputContextState::instance().setFocusSemantic(input_policy::FocusSemantic::ButtonMatrix);
++        } else {
++            focusLockInput();
++        }
+     }
+ }
+ 
+@@ -4889,7 +6054,7 @@ void TFTView_320x240::ui_event_SettingsButton(lv_event_t *e)
+         if (THIS->db.uiConfig.settings_lock) {
+             lv_obj_set_hidden(objects.tab_page_basic_settings, true);
+             THIS->ui_set_active(objects.settings_button, objects.controller_panel, objects.top_settings_panel);
+-            lv_screen_load_anim(objects.lock_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
++            THIS->showLockScreen();
+         } else {
+             THIS->ui_set_active(objects.settings_button, objects.controller_panel, objects.top_settings_panel);
+         }
+@@ -5376,8 +6541,13 @@ void TFTView_320x240::ui_event_KeyboardButton(lv_event_t *e)
+             THIS->showKeyboard(objects.nodes_hl_name_area);
+             break;
+         case 7:
+-            lv_group_focus_obj(objects.settings_screen_lock_password_textarea);
++            if (lockTypeChoice == eLockPin) {
++                THIS->showPinKeyboard(); // digits only, not the full keyboard
++                return;
++            }
++            lv_obj_set_hidden(pinKeyboard, true);
+             THIS->showKeyboard(objects.settings_screen_lock_password_textarea);
++            lv_group_focus_obj(objects.settings_screen_lock_password_textarea);
+             break;
+         case 8:
+             lv_group_focus_obj(objects.settings_wifi_ssid_textarea);
+@@ -5742,9 +6912,9 @@ void TFTView_320x240::ui_event_screen_lock_button(lv_event_t *e)
+ {
+     lv_event_code_t event_code = lv_event_get_code(e);
+     if (event_code == LV_EVENT_CLICKED && THIS->activeSettings == eNone) {
+-        char buf[10];
+-        lv_snprintf(buf, 7, "%06d", THIS->db.uiConfig.pin_code);
+-        lv_textarea_set_text(objects.settings_screen_lock_password_textarea, buf);
++        applyLockType(lockType);
++        lv_obj_scroll_to_y(objects.settings_screen_lock_panel, 0, LV_ANIM_OFF);
++        lv_obj_set_state(messagesLockSwitch, LV_STATE_CHECKED, messagesLock);
+         if (THIS->db.uiConfig.screen_lock) {
+             lv_obj_add_state(objects.settings_screen_lock_switch, LV_STATE_CHECKED);
+         } else {
+@@ -6084,90 +7254,28 @@ void TFTView_320x240::ui_event_calibration_screen_loaded(lv_event_t *e)
+ 
+ void TFTView_320x240::ui_event_pin_screen_button(lv_event_t *e)
+ {
+-    static const char *hidden[7] = {"o o o o o o", "* o o o o o", "* * o o o o", "* * * o o o",
+-                                    "* * * * o o", "* * * * * o", "* * * * * *"};
+-    static char pinEntered[7]{};
+-
+-    auto restoreAfterMainScreenLoad = []() {
+-        if (lv_screen_active() == objects.main_screen) {
+-            THIS->restoreActivePanelFocus();
+-        } else {
+-            THIS->pendingFocusRestoreOnMainLoad = true;
+-        }
+-    };
+-
+-    auto unlockScreen = [&restoreAfterMainScreenLoad]() {
+-        pinKeys = 0;
+-        screenLocked = false;
+-        lv_obj_set_hidden(objects.tab_page_basic_settings, false);
+-        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_FADE_IN, 100, 0, false);
+-        lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
+-        restoreAfterMainScreenLoad();
+-    };
+-
+     lv_event_code_t event_code = lv_event_get_code(e);
+-    if (event_code == LV_EVENT_CLICKED && lv_screen_active() == objects.lock_screen) {
++    if (lv_screen_active() != objects.lock_screen)
++        return;
++
++    if (event_code == LV_EVENT_CLICKED) {
+         lv_obj_t *obj = (lv_obj_t *)lv_event_get_target(e);
+-        uint32_t id = lv_buttonmatrix_get_selected_button(obj);
+-        const char *key = lv_buttonmatrix_get_button_text(obj, id);
+-        switch (*key) {
+-        case 'X': {
+-            pinKeys = 0;
+-            lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
+-            if (!screenLocked) {
+-                lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_FADE_IN, 100, 0, false);
+-                restoreAfterMainScreenLoad();
+-            } else {
+-                // TODO: init screen saver
+-            }
+-            break;
+-        }
+-        case '0':
+-        case '1':
+-        case '2':
+-        case '3':
+-        case '4':
+-        case '5':
+-        case '6':
+-        case '7':
+-        case '8':
+-        case '9': {
+-            if (pinKeys < 6) {
+-                pinEntered[pinKeys++] = *key;
+-                lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
+-
+-                char buf[10];
+-                lv_snprintf(buf, 7, "%06d", THIS->db.uiConfig.pin_code);
+-                if (pinKeys == 6 && strcmp(pinEntered, buf) == 0) {
+-                    unlockScreen();
+-                }
+-            }
+-            break;
+-        }
+-        case 'D': {
+-            if (pinKeys > 0) {
+-                pinEntered[--pinKeys] = '\0';
+-                lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
+-            }
+-            break;
+-        }
+-        default:
+-            break;
+-        }
++        const char *key = lv_buttonmatrix_get_button_text(obj, lv_buttonmatrix_get_selected_button(obj));
++        if (key)
++            pinKeyPressed(*key);
+     } else if (event_code == LV_EVENT_KEY) {
++        // hardware keyboard (also the T-Deck letters with a digit printed on them, as in the number
++        // fields); after a digit, select OK so that Enter confirms the PIN
+         uint32_t key = lv_event_get_key(e);
+-        if (key >= '0' && key <= '9') {
+-            if (pinKeys < 6) {
+-                pinEntered[pinKeys++] = (char)key;
+-                lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
+-
+-                char buf[10];
+-                lv_snprintf(buf, 7, "%06d", THIS->db.uiConfig.pin_code);
+-                if (pinKeys == 6 && strcmp(pinEntered, buf) == 0) {
+-                    unlockScreen();
+-                }
+-            }
+-        } else if (key == LV_KEY_UP || key == LV_KEY_DOWN || key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
++        char digit = key >= '0' && key <= '9' ? (char)key : currencyKeyDigit(key);
++        if (digit && digit != '.') {
++            pinKeyPressed(digit);
++            lv_buttonmatrix_set_selected_button(objects.screen_lock_button_matrix, lockKeypadOkButton);
++        } else if (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL)
++            pinKeyPressed('D');
++        else if (key == LV_KEY_ESC)
++            pinKeyPressed('X');
++        else if (key == LV_KEY_UP || key == LV_KEY_DOWN || key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
+             uint32_t cur = lv_buttonmatrix_get_selected_button(objects.screen_lock_button_matrix);
+             if (cur == LV_BUTTONMATRIX_BUTTON_NONE)
+                 cur = 0;
+@@ -6184,15 +7292,50 @@ void TFTView_320x240::ui_event_pin_screen_button(lv_event_t *e)
+                 lv_buttonmatrix_set_selected_button(objects.screen_lock_button_matrix, (uint32_t)target);
+             }
+             lv_event_stop_processing(e); // prevent LVGL's native prev/next handler
+-        } else if (key == LV_KEY_BACKSPACE) {
+-            if (pinKeys > 0) {
+-                pinEntered[--pinKeys] = '\0';
+-                lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
+-            }
+         }
+     }
+ }
+ 
++void TFTView_320x240::pinKeyPressed(char key)
++{
++    switch (key) {
++    case 'X': {
++        pinKeys = 0;
++        showPinDigits(0);
++        if (screenLocked) {
++            break;
++        } else if (pendingMessages.panel) {
++            // cancelled messages unlock: stay on the current panel
++            pendingMessages = {};
++        } else {
++            // cancelled settings unlock: don't leave the (hidden) settings panel open
++            THIS->ui_set_active(objects.home_button, objects.home_panel, objects.top_panel);
++        }
++        THIS->leaveLockScreen();
++        break;
++    }
++    case 'O': {
++        pinEntered[pinKeys] = '\0';
++        if (!tryUnlock(pinEntered)) {
++            pinKeys = 0;
++            lv_label_set_text(objects.lock_screen_digits_label, _("wrong PIN"));
++        }
++        break;
++    }
++    case 'D': {
++        if (pinKeys > 0)
++            showPinDigits(--pinKeys);
++        break;
++    }
++    default:
++        if (key >= '0' && key <= '9' && pinKeys < maxPinLength) {
++            pinEntered[pinKeys++] = key;
++            showPinDigits(pinKeys);
++        }
++        break;
++    }
++}
++
+ void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
+ {
+     lv_event_code_t event_code = lv_event_get_code(e);
+@@ -8242,19 +9385,51 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+             const char *pin = lv_textarea_get_text(objects.settings_screen_lock_password_textarea);
+             bool screenLock = lv_obj_has_state(objects.settings_screen_lock_switch, LV_STATE_CHECKED);
+             bool settingsLock = lv_obj_has_state(objects.settings_settings_lock_switch, LV_STATE_CHECKED);
+-            if ((screenLock || settingsLock) && (atol(pin) == 0 || strlen(pin) != 6))
+-                return; // require pin != "000000"
++            bool lockMessages = lv_obj_has_state(messagesLockSwitch, LV_STATE_CHECKED);
++            LockType type = lockTypeChoice;
++            if ((screenLock || settingsLock || lockMessages) && strlen(pin) == 0)
++                return; // a lock needs a PIN, password or pattern
++            if (!validLockPassword(pin, type))
++                return;
++            // a changed PIN or password has to be entered twice (a pattern is drawn twice when it's set up)
++            bool changed = type != eLockSwipe && *pin && (type != lockType || strcmp(pin, lockPin) != 0);
++            if (changed && strcmp(lockPinFirst, pin) != 0) {
++                lv_obj_t *ta = objects.settings_screen_lock_password_textarea;
++                bool textMode = type == eLockText;
++                if (!lockPinFirst[0]) {
++                    strcpy(lockPinFirst, pin);
++                    lv_label_set_text(lockPasswordLabel, textMode ? _("Repeat") : _("Repeat PIN"));
++                    lv_textarea_set_placeholder_text(ta, _("again"));
++                } else {
++                    lockPinFirst[0] = '\0';
++                    lv_label_set_text(lockPasswordLabel, textMode ? _("Password") : _("Lock PIN"));
++                    lv_textarea_set_placeholder_text(ta, _("no match"));
++                }
++                lv_textarea_set_text(ta, "");
++                lv_obj_scroll_to_view_recursive(ta, LV_ANIM_OFF);
++                if (textMode) {
++                    THIS->showKeyboard(ta);
++                    lv_group_focus_obj(ta);
++                } else {
++                    THIS->showPinKeyboard();
++                }
++                return;
++            }
++            lockPinFirst[0] = '\0';
++            if (!THIS->saveLockConfig(pin, lockMessages, type))
++                return;
++            // the password now lives in the lock config file
+             if ((screenLock != THIS->db.uiConfig.screen_lock) || settingsLock != THIS->db.uiConfig.settings_lock ||
+-                atol(pin) != THIS->db.uiConfig.pin_code) {
++                THIS->db.uiConfig.pin_code != 0) {
+                 THIS->db.uiConfig.screen_lock = screenLock;
+                 THIS->db.uiConfig.settings_lock = settingsLock;
+-                THIS->db.uiConfig.pin_code = atol(pin);
++                THIS->db.uiConfig.pin_code = 0;
+                 THIS->controller->storeUIConfig(THIS->db.uiConfig);
+             }
+ 
+-            char buf[40];
+-            lv_snprintf(buf, 40, _("Lock: %s/%s"), screenLock ? _("on") : _("off"), settingsLock ? _("on") : _("off"));
+-            lv_label_set_text(objects.basic_settings_screen_lock_label, buf);
++            THIS->updateLockLabel();
++            lv_obj_set_hidden(pinKeyboard, true);
++            lv_obj_set_hidden(objects.keyboard, true);
+             lv_obj_set_hidden(objects.settings_screen_lock_panel, true);
+ 
+             break;
+@@ -8539,6 +9714,8 @@ void TFTView_320x240::ui_event_cancel(lv_event_t *e)
+             break;
+         }
+         case eScreenLock: {
++            lv_obj_set_hidden(pinKeyboard, true);
++            lv_obj_set_hidden(objects.keyboard, true);
+             lv_obj_set_hidden(objects.settings_screen_lock_panel, true);
+             lv_group_focus_obj(objects.basic_settings_screen_lock_button);
+             break;
+@@ -9852,7 +11029,10 @@ void TFTView_320x240::notifyResync(bool show)
+     } else {
+         messageAlert(_("Resync ..."), show);
+         if (!show) {
+-            lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
++            if (screenLocked && db.uiConfig.screen_lock)
++                showLockScreen();
++            else
++                lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+         }
+     }
+     syncNodeListPresentation(true);
+@@ -9875,6 +11055,7 @@ void TFTView_320x240::blankScreen(bool enable)
+ {
+     ILOG_DEBUG("%s screen (%s)", enable ? "blank" : "unblank", screenLocked ? "locked" : "timeout");
+     if (enable) {
++        pendingMessages = {};
+         pendingFocusRestoreOnMainLoad = false;
+         blankedFromLockScreen = objects.lock_screen && lv_screen_active() == objects.lock_screen;
+         setInputGroup(groups.mainButtons);
+@@ -9882,8 +11063,10 @@ void TFTView_320x240::blankScreen(bool enable)
+     } else {
+         const bool returnToLockScreen = blankedFromLockScreen || (screenLocked && db.uiConfig.screen_lock);
+         blankedFromLockScreen = false;
+-        if (returnToLockScreen && objects.lock_screen) {
+-            lv_screen_load_anim(objects.lock_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
++        if (objects.main_screen && (returnToLockScreen || db.uiConfig.screen_lock)) {
++            screenLocked = true;
++            screenUnlockRequest = true; // keep the display on while the PIN screen is shown
++            showLockScreen();
+         } else if (objects.main_screen) {
+             lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+             restoreActivePanelFocus();
+@@ -9905,11 +11088,16 @@ void TFTView_320x240::screenSaving(bool enabled)
+         lv_screen_load_anim(objects.blank_screen, LV_SCR_LOAD_ANIM_FADE_OUT, 0, 0, false);
+         screenLocked = true;
+         screenUnlockRequest = false;
++        pendingMessages = {};
+     } else {
+         screenUnlockRequest = true;
+-        if (db.uiConfig.screen_lock) {
++        if (objects.main_screen && db.uiConfig.screen_lock) {
+             ILOG_DEBUG("showing lock screen");
+-            lv_screen_load_anim(objects.lock_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
++            // stays locked until the PIN is entered, but the display must stay on meanwhile;
++            // otherwise the PIN screen dims away right after wakeup
++            screenLocked = true;
++            screenUnlockRequest = true;
++            showLockScreen();
+         } else if (objects.main_screen) {
+             ILOG_DEBUG("showing main screen");
+             lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+@@ -9917,6 +11105,12 @@ void TFTView_320x240::screenSaving(bool enabled)
+                 lv_event_t e = {.code = LV_EVENT_CLICKED};
+                 ui_event_cancel(&e);
+             }
++            if ((db.uiConfig.settings_lock &&
++                 (activePanel == objects.controller_panel || activePanel == ui_AdvancedSettingsPanel)) ||
++                (messagesLock && isMessagesPanel(activePanel))) {
++                // re-lock settings/messages that were unlocked before the screen went off
++                ui_set_active(objects.home_button, objects.home_panel, objects.top_panel);
++            }
+             screenLocked = false;
+             restoreActivePanelFocus();
+         } else {
