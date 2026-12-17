@@ -1,0 +1,1431 @@
+diff --git a/include/comms/FtpdServer.h b/include/comms/FtpdServer.h
+--- a/include/comms/FtpdServer.h
++++ b/include/comms/FtpdServer.h
+@@ -0,0 +1,34 @@
++#pragma once
++
++#include <cstdint>
++#include <deque>
++#include <string>
++
++class IStorage;
++
++/**
++ * FTP: the SD card over FTP (port 21, 2121 when 21 is taken), passive mode only (PASV, EPSV), served by a
++ * small server that does its work in slices on the UI task (poll), as the SD card shares its bus with the
++ * screen and the radio, like the WUI's web server. With a code, a client logs in with it as the password
++ * and any user name; without one, every user name gets in without a password (anonymous too). Uploads go
++ * into <name>.ftppart until they're all there. The WiFi it runs on comes from the WUI (wui::startHotspot)
++ */
++namespace ftpd
++{
++// with code "" everyone gets in, without a password
++bool start(IStorage *(*storage)(void), const std::string &code);
++void stop(void);
++bool running(void);
++int port(void);
++// how many FTP clients are logged in now
++int clients(void);
++// does what the connections need for up to budgetMs; true when there was something to do
++bool poll(uint32_t budgetMs);
++// what it did last, for the screen ("Upload a.jpg 1.2 MB"); true once after it changed
++bool activityChanged(void);
++const std::string &activity(void);
++// what it did, a line for each file operation, the newest last, like a terminal (a progress line is
++// updated in place until it's done); opLogVersion changes with every change to it
++const std::deque<std::string> &opLog(void);
++uint32_t opLogVersion(void);
++} // namespace ftpd
+diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -86,6 +86,9 @@
+     // the WUI takes every key and the trackball while it's open; true when it did
+     static bool wuiKey(lv_indev_t *indev, uint32_t key);
+     static bool wuiEncoder(lv_indev_t *indev, lv_indev_data_t *data);
++    // FTP takes every key and the trackball while it's open; true when it did
++    static bool ftpKey(lv_indev_t *indev, uint32_t key);
++    static bool ftpEncoder(lv_indev_t *indev, lv_indev_data_t *data);
+     // the browser takes every key and the trackball while it's open; true when it did
+     static bool browserKey(lv_indev_t *indev, uint32_t key);
+     static bool browserEncoder(lv_indev_t *indev, lv_indev_data_t *data);
+@@ -604,6 +607,9 @@
+     void createBtFiles(void);
+     static void ui_event_bt_files(lv_event_t *e);
+     static void ui_event_wui(lv_event_t *e);
++    void createFtpButton(void);
++    void createFtp(void);
++    static void ui_event_ftp(lv_event_t *e);
+     void createChessButton(void);
+     void createChess(void);
+     static void ui_event_chess(lv_event_t *e);
+diff --git a/source/comms/FtpdServer.cpp b/source/comms/FtpdServer.cpp
+--- a/source/comms/FtpdServer.cpp
++++ b/source/comms/FtpdServer.cpp
+@@ -0,0 +1,938 @@
++#include "comms/FtpdServer.h"
++
++#if defined(ARCH_PORTDUINO) || (defined(ARDUINO_ARCH_ESP32) && !defined(CONFIG_IDF_TARGET_ESP32P4))
++
++#include "lvgl.h"
++#include "storage/IStorage.h"
++#include "util/ILog.h"
++#include <algorithm>
++#include <arpa/inet.h>
++#include <cerrno>
++#include <cstring>
++#include <fcntl.h>
++#include <memory>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#include <vector>
++
++#ifndef MSG_NOSIGNAL
++#define MSG_NOSIGNAL 0
++#endif
++
++namespace ftpd
++{
++namespace
++{
++constexpr int maxSessions = 3;         // each takes up to three sockets (control, passive listener, data)
++constexpr size_t chunk = 8192;
++constexpr size_t maxLine = 1024;       // a command line longer than this is refused
++constexpr uint32_t idleMs = 300000;    // a session that does nothing this long is closed
++constexpr uint32_t dataWaitMs = 20000; // how long a transfer waits for its data connection
++constexpr uint32_t stallMs = 30000;    // a transfer that moves nothing this long is broken off
++constexpr size_t maxEntries = 20000;   // a folder is listed up to this many entries
++constexpr size_t maxLog = 60;          // the log keeps this many lines
++constexpr int maxTries = 3;            // wrong passwords before the connection is closed
++const char *partSuffix = ".ftppart";   // an upload goes into <name>.ftppart until it's all there
++
++enum class Xfer { None, List, Nlst, Mlsd, Retr, Stor, Appe };
++
++struct Session {
++    int fd = -1;            // the control connection
++    std::string in;         // command bytes as they come in
++    std::string out;        // replies still to send, from outPos
++    size_t outPos = 0;
++    bool closing = false;   // close once the replies are sent (QUIT, too many wrong passwords)
++    bool userGiven = false, loggedIn = false;
++    int tries = 0;
++    std::string cwd = "/";
++    std::string renameFrom; // RNFR, for the RNTO that follows
++    uint64_t rest = 0;      // REST: where the next download starts
++    int pasvFd = -1;        // the passive listener, until the data connection comes
++    int dataFd = -1;        // the data connection
++    Xfer xfer = Xfer::None; // the transfer under way (or waiting for its data connection)
++    std::string data;       // bytes to send on the data connection, from dataPos
++    size_t dataPos = 0;
++    std::unique_ptr<IFile> file;
++    uint64_t left = 0, total = 0, done = 0; // download: bytes still to read, of how many; upload: bytes so far
++    std::string path, name; // the file's path and name
++    uint32_t gen = 0;       // the storage's generation when the file was opened
++    uint32_t last = 0;      // when something last happened on the control connection
++    uint32_t xferAt = 0;    // when the transfer last moved (or started waiting)
++    int64_t shown = -1;     // the progress last shown (percent, or for an upload the MB)
++    uint32_t peer = 0;      // the client's address
++};
++
++int listenFd = -1, portNo = 0;
++IStorage *(*storageFn)(void) = nullptr;
++std::string code;
++Session sessions[maxSessions];
++std::vector<char> buf;
++std::string act;
++bool actNew = false;
++std::deque<std::string> logLines;
++bool logProgress = false; // the last line is a progress line, updated in place
++uint32_t logVer = 0;
++
++// a line for the log; a progress line (of an upload or a download) stays the last line and is updated in
++// place, until the next line, which is what came of it, takes its place
++void logLine(const std::string &text, bool isProgress)
++{
++    if (logProgress && !logLines.empty())
++        logLines.back() = text;
++    else
++        logLines.push_back(text);
++    while (logLines.size() > maxLog)
++        logLines.pop_front();
++    logProgress = isProgress;
++    logVer++;
++}
++
++void setActivity(const std::string &text, bool isProgress = false)
++{
++    act = text;
++    actNew = true;
++    logLine(text, isProgress);
++}
++
++// a 64 bit number in decimal; the ESP32's printf (newlib nano) has no %llu
++std::string num(uint64_t n)
++{
++    char text[24], *p = text + sizeof(text);
++    *--p = '\0';
++    do {
++        *--p = '0' + n % 10;
++        n /= 10;
++    } while (n);
++    return p;
++}
++
++std::string upper(std::string s)
++{
++    std::transform(s.begin(), s.end(), s.begin(), ::toupper);
++    return s;
++}
++
++std::string megabytes(uint64_t n)
++{
++    char text[24];
++    snprintf(text, sizeof(text), "%u.%u MB", (unsigned)(n / 1000000), (unsigned)(n % 1000000 / 100000));
++    return text;
++}
++
++std::string baseName(const std::string &path)
++{
++    return path.substr(path.find_last_of('/') + 1);
++}
++
++std::string parentOf(const std::string &path)
++{
++    size_t slash = path.find_last_of('/');
++    return slash == 0 || slash == std::string::npos ? "/" : path.substr(0, slash);
++}
++
++std::string join(const std::string &dir, const std::string &name)
++{
++    return dir == "/" ? "/" + name : dir + "/" + name;
++}
++
++// a path the client gave, from the session's folder, as an absolute path without "." and ".." parts, empty
++// parts or a slash at the end; false when it can't be one
++bool resolve(const Session &s, const std::string &arg, std::string &path)
++{
++    if (arg.find('\\') != std::string::npos || arg.find('\0') != std::string::npos)
++        return false;
++    std::string full = arg.empty() ? s.cwd : arg[0] == '/' ? arg : join(s.cwd, arg);
++    std::vector<std::string> parts;
++    size_t pos = 0;
++    while (pos <= full.size()) {
++        size_t end = full.find('/', pos);
++        if (end == std::string::npos)
++            end = full.size();
++        std::string part = full.substr(pos, end - pos);
++        if (part == "..") {
++            if (!parts.empty())
++                parts.pop_back();
++        } else if (!part.empty() && part != ".") {
++            parts.push_back(part);
++        }
++        pos = end + 1;
++    }
++    path.clear();
++    for (const std::string &part : parts)
++        path += "/" + part;
++    if (path.empty())
++        path = "/";
++    return true;
++}
++
++// a path in a reply, between quotes: a quote in it is doubled
++std::string quoted(const std::string &path)
++{
++    std::string out = "\"";
++    for (char c : path)
++        out += c == '"' ? std::string("\"\"") : std::string(1, c);
++    return out + "\"";
++}
++
++bool isDir(IStorage *sd, const std::string &path)
++{
++    return path == "/" || sd->list(path.c_str(), [](const char *, bool) {});
++}
++
++void reply(Session &s, const std::string &text)
++{
++    s.out += text + "\r\n";
++}
++
++std::string peerText(uint32_t addr)
++{
++    struct in_addr a;
++    a.s_addr = addr;
++    char text[INET_ADDRSTRLEN] = "";
++    inet_ntop(AF_INET, &a, text, sizeof(text));
++    return text;
++}
++
++void closeFd(int &fd)
++{
++    if (fd >= 0) {
++        shutdown(fd, SHUT_RDWR);
++        close(fd);
++    }
++    fd = -1;
++}
++
++void closeData(Session &s)
++{
++    closeFd(s.dataFd);
++    closeFd(s.pasvFd);
++    s.data.clear();
++    s.dataPos = 0;
++}
++
++// the transfer under way ends without what it was for: an upload's part file goes
++void dropTransfer(Session &s, const char *why)
++{
++    bool upload = s.xfer == Xfer::Stor || s.xfer == Xfer::Appe;
++    if (s.file) {
++        s.file.reset();
++        IStorage *sd = storageFn ? storageFn() : nullptr;
++        if (upload && s.xfer == Xfer::Stor && sd && sd->generation() == s.gen)
++            sd->remove((s.path + partSuffix).c_str());
++        setActivity((upload ? "Upload of " : "Download of ") + s.name + " " + why);
++    }
++    s.xfer = Xfer::None;
++    closeData(s);
++}
++
++void closeSession(Session &s)
++{
++    if (s.xfer != Xfer::None)
++        dropTransfer(s, "broken off");
++    closeData(s);
++    if (s.fd >= 0) {
++        if (s.loggedIn)
++            setActivity("Logged out " + peerText(s.peer));
++        closeFd(s.fd);
++    }
++    s = Session();
++}
++
++bool wouldBlock(void)
++{
++    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
++}
++
++bool nonBlocking(int fd)
++{
++    return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) == 0;
++}
++
++// a passive listener on a port of the system's choice, on the address the control connection came in on
++bool openPassive(Session &s, uint32_t &addr, int &dataPort)
++{
++    closeData(s);
++    struct sockaddr_in local = {};
++    socklen_t len = sizeof(local);
++    if (getsockname(s.fd, (struct sockaddr *)&local, &len) != 0 || local.sin_family != AF_INET)
++        return false;
++    int fd = socket(AF_INET, SOCK_STREAM, 0);
++    if (fd < 0)
++        return false;
++    struct sockaddr_in bindAddr = {};
++    bindAddr.sin_family = AF_INET;
++    bindAddr.sin_port = 0;
++    bindAddr.sin_addr = local.sin_addr;
++    struct sockaddr_in got = {};
++    len = sizeof(got);
++    if (bind(fd, (struct sockaddr *)&bindAddr, sizeof(bindAddr)) != 0 || listen(fd, 1) != 0 || !nonBlocking(fd) ||
++        getsockname(fd, (struct sockaddr *)&got, &len) != 0) {
++        close(fd);
++        return false;
++    }
++    s.pasvFd = fd;
++    addr = ntohl(local.sin_addr.s_addr);
++    dataPort = ntohs(got.sin_port);
++    return true;
++}
++
++// a folder as LIST (ls -l), NLST (names) or MLSD (facts) gives it
++bool listing(IStorage *sd, const std::string &dir, Xfer kind, std::string &out)
++{
++    size_t count = 0;
++    out.clear();
++    return sd->listSized(dir.c_str(), [&](const char *name, bool folder, uint64_t size) {
++        if (++count > maxEntries)
++            return;
++        if (kind == Xfer::Nlst) {
++            out += name;
++        } else if (kind == Xfer::Mlsd) {
++            out += folder ? "type=dir;perm=elcmfp;" : "type=file;size=" + num(size) + ";perm=adfrw;";
++            out += " ";
++            out += name;
++        } else {
++            std::string sizeText = num(folder ? 0 : size);
++            out += folder ? "drwxr-xr-x 1 wshtf wshtf " : "-rw-r--r-- 1 wshtf wshtf ";
++            if (sizeText.size() < 12)
++                out += std::string(12 - sizeText.size(), ' ');
++            out += sizeText + " Jan  1  2026 " + name;
++        }
++        out += "\r\n";
++    });
++}
++
++void startTransfer(Session &s, Xfer kind)
++{
++    s.xfer = kind;
++    s.xferAt = lv_tick_get();
++    s.shown = -1;
++}
++
++// a transfer is done (the data all sent or all received): the data connection closes and the client hears it
++void finishTransfer(Session &s)
++{
++    IStorage *sd = storageFn();
++    if (s.xfer == Xfer::Stor || s.xfer == Xfer::Appe) {
++        s.file.reset();
++        bool ok = true;
++        if (s.xfer == Xfer::Stor) {
++            std::string part = s.path + partSuffix;
++            if (sd->exists(s.path.c_str()))
++                sd->remove(s.path.c_str());
++            ok = sd->rename(part.c_str(), s.path.c_str());
++            if (!ok)
++                sd->remove(part.c_str());
++        }
++        if (ok) {
++            setActivity("Uploaded " + s.path + " (" + num(s.done) + " bytes)");
++            reply(s, "226 Upload done");
++        } else {
++            setActivity("Upload of " + s.name + " failed");
++            reply(s, "451 Cannot save " + s.name);
++        }
++    } else if (s.xfer == Xfer::Retr) {
++        s.file.reset();
++        setActivity("Downloaded " + s.path);
++        reply(s, "226 Download done");
++    } else {
++        reply(s, "226 Listing done");
++    }
++    s.xfer = Xfer::None;
++    closeData(s);
++}
++
++void progress(Session &s)
++{
++    if (s.xfer == Xfer::Retr) {
++        int64_t pct = s.total ? (int64_t)((s.total - s.left) * 100 / s.total) : 100;
++        if (pct / 5 != s.shown / 5) {
++            s.shown = pct;
++            char text[16];
++            snprintf(text, sizeof(text), " %d%%", (int)pct);
++            setActivity("Download " + s.name + text, true);
++        }
++    } else {
++        int64_t tenths = (int64_t)(s.done / 250000); // every quarter MB
++        if (tenths != s.shown) {
++            s.shown = tenths;
++            setActivity("Upload " + s.name + " " + megabytes(s.done), true);
++        }
++    }
++}
++
++// a command that needs the data connection: it must have been opened with PASV or EPSV
++bool needData(Session &s)
++{
++    if (s.xfer != Xfer::None) {
++        reply(s, "450 A transfer is under way");
++        return false;
++    }
++    if (s.pasvFd < 0 && s.dataFd < 0) {
++        reply(s, "425 Use PASV or EPSV first");
++        return false;
++    }
++    return true;
++}
++
++void command(Session &s, const std::string &line)
++{
++    size_t sp = line.find(' ');
++    std::string cmd = upper(line.substr(0, sp)), arg = sp == std::string::npos ? "" : line.substr(sp + 1);
++    IStorage *sd = storageFn ? storageFn() : nullptr;
++
++    // before the login
++    if (cmd == "USER") {
++        s.userGiven = true;
++        s.loggedIn = false;
++        if (code.empty()) {
++            s.loggedIn = true;
++            setActivity("Logged in " + peerText(s.peer));
++            reply(s, "230 Logged in, no password needed");
++        } else {
++            reply(s, "331 Password please");
++        }
++        return;
++    }
++    if (cmd == "PASS") {
++        if (s.loggedIn)
++            return reply(s, "230 Logged in");
++        if (!s.userGiven)
++            return reply(s, "503 USER first");
++        if (arg == code) {
++            s.loggedIn = true;
++            setActivity("Logged in " + peerText(s.peer));
++            return reply(s, "230 Logged in");
++        }
++        setActivity("Wrong password from " + peerText(s.peer));
++        reply(s, "530 Wrong password");
++        if (++s.tries >= maxTries)
++            s.closing = true;
++        return;
++    }
++    if (cmd == "QUIT") {
++        reply(s, "221 Bye");
++        s.closing = true;
++        return;
++    }
++    if (cmd == "NOOP")
++        return reply(s, "200 OK");
++    if (cmd == "SYST")
++        return reply(s, "215 UNIX Type: L8");
++    if (cmd == "FEAT")
++        return reply(s, "211-Features:\r\n UTF8\r\n SIZE\r\n MLSD\r\n EPSV\r\n PASV\r\n REST STREAM\r\n211 End");
++    if (cmd == "OPTS")
++        return reply(s, "200 OK");
++    if (cmd == "AUTH" || cmd == "PBSZ" || cmd == "PROT")
++        return reply(s, "502 No TLS: plain FTP only");
++    if (cmd == "HELP")
++        return reply(s, "214 Passive mode only (PASV, EPSV)");
++    if (!s.loggedIn)
++        return reply(s, "530 Log in first");
++    if (!sd)
++        return reply(s, "421 No SD card");
++
++    std::string path;
++    if (cmd == "PWD" || cmd == "XPWD")
++        return reply(s, "257 " + quoted(s.cwd) + " is the current folder");
++    if (cmd == "CWD" || cmd == "XCWD" || cmd == "CDUP" || cmd == "XCUP") {
++        if (!resolve(s, cmd == "CDUP" || cmd == "XCUP" ? ".." : arg, path) || !isDir(sd, path))
++            return reply(s, "550 No such folder");
++        s.cwd = path;
++        return reply(s, "250 Now in " + path);
++    }
++    if (cmd == "TYPE" || cmd == "MODE" || cmd == "STRU")
++        return reply(s, "200 OK"); // everything goes as it is (binary)
++    if (cmd == "ALLO")
++        return reply(s, "202 No need");
++    if (cmd == "PORT" || cmd == "EPRT")
++        return reply(s, "502 Active mode isn't supported: use passive mode");
++    if (cmd == "PASV" || cmd == "EPSV") {
++        if (s.xfer != Xfer::None)
++            return reply(s, "450 A transfer is under way");
++        uint32_t addr;
++        int dataPort;
++        if (!openPassive(s, addr, dataPort))
++            return reply(s, "425 Cannot open a data connection");
++        char text[96];
++        if (cmd == "PASV")
++            snprintf(text, sizeof(text), "227 Entering Passive Mode (%u,%u,%u,%u,%d,%d)", (unsigned)(addr >> 24),
++                     (unsigned)(addr >> 16 & 0xff), (unsigned)(addr >> 8 & 0xff), (unsigned)(addr & 0xff), dataPort >> 8,
++                     dataPort & 0xff);
++        else
++            snprintf(text, sizeof(text), "229 Entering Extended Passive Mode (|||%d|)", dataPort);
++        return reply(s, text);
++    }
++    if (cmd == "REST") {
++        s.rest = strtoull(arg.c_str(), nullptr, 10);
++        return reply(s, "350 Restarting at " + num(s.rest));
++    }
++    if (cmd == "ABOR") {
++        if (s.xfer != Xfer::None) {
++            dropTransfer(s, "broken off");
++            reply(s, "426 Transfer broken off");
++            return reply(s, "226 ABOR done");
++        }
++        closeData(s);
++        return reply(s, "225 No transfer under way");
++    }
++    if (cmd == "STAT" && arg.empty())
++        return reply(s, "211 WSHTF FTP, in " + s.cwd);
++    if (cmd == "LIST" || cmd == "NLST" || cmd == "MLSD") {
++        // ls options ("-la") are left out
++        while (!arg.empty() && arg[0] == '-') {
++            size_t end = arg.find(' ');
++            arg = end == std::string::npos ? "" : arg.substr(end + 1);
++        }
++        if (!needData(s))
++            return;
++        Xfer kind = cmd == "LIST" ? Xfer::List : cmd == "NLST" ? Xfer::Nlst : Xfer::Mlsd;
++        if (!resolve(s, arg, path) || !listing(sd, path, kind, s.data)) {
++            closeData(s);
++            return reply(s, "550 No such folder");
++        }
++        s.dataPos = 0;
++        startTransfer(s, kind);
++        return reply(s, "150 Listing " + path);
++    }
++    if (cmd == "SIZE") {
++        if (!resolve(s, arg, path))
++            return reply(s, "550 No such file");
++        std::unique_ptr<IFile> f = isDir(sd, path) ? nullptr : sd->open(path.c_str(), OpenMode::Read);
++        if (!f)
++            return reply(s, "550 No such file");
++        return reply(s, "213 " + num(f->size()));
++    }
++    if (cmd == "RETR") {
++        uint64_t from = s.rest;
++        s.rest = 0;
++        if (!needData(s))
++            return;
++        if (!resolve(s, arg, path) || isDir(sd, path) || !(s.file = sd->open(path.c_str(), OpenMode::Read))) {
++            closeData(s);
++            return reply(s, "550 No such file");
++        }
++        s.total = s.file->size();
++        if (from > s.total || (from && !s.file->seek(from))) {
++            s.file.reset();
++            closeData(s);
++            return reply(s, "554 Cannot start there");
++        }
++        s.left = s.total - from;
++        s.path = path;
++        s.name = baseName(path);
++        s.gen = sd->generation();
++        startTransfer(s, Xfer::Retr);
++        progress(s);
++        return reply(s, "150 Sending " + s.name + " (" + num(s.left) + " bytes)");
++    }
++    if (cmd == "STOR" || cmd == "APPE") {
++        bool append = cmd == "APPE";
++        uint64_t from = s.rest;
++        s.rest = 0;
++        if (from)
++            return reply(s, "554 Uploads start at the beginning (no REST)");
++        if (!needData(s))
++            return;
++        if (!resolve(s, arg, path) || path == "/" || isDir(sd, path) || !isDir(sd, parentOf(path))) {
++            closeData(s);
++            return reply(s, "553 Cannot save there");
++        }
++        std::string target = append ? path : path + partSuffix;
++        if (!append && sd->exists(target.c_str()))
++            sd->remove(target.c_str());
++        if (!(s.file = sd->open(target.c_str(), append ? OpenMode::Append : OpenMode::Write))) {
++            closeData(s);
++            return reply(s, "553 Cannot save " + baseName(path));
++        }
++        s.path = path;
++        s.name = baseName(path);
++        s.done = 0;
++        s.gen = sd->generation();
++        startTransfer(s, append ? Xfer::Appe : Xfer::Stor);
++        progress(s);
++        return reply(s, "150 Receiving " + s.name);
++    }
++    if (cmd == "DELE") {
++        if (!resolve(s, arg, path) || path == "/" || isDir(sd, path) || !sd->remove(path.c_str()))
++            return reply(s, "550 Cannot delete it");
++        setActivity("Deleted " + path);
++        return reply(s, "250 Deleted");
++    }
++    if (cmd == "MKD" || cmd == "XMKD") {
++        if (!resolve(s, arg, path) || path == "/" || sd->exists(path.c_str()) || !sd->mkdir(path.c_str()))
++            return reply(s, "550 Cannot make that folder");
++        setActivity("New folder " + path);
++        return reply(s, "257 " + quoted(path) + " made");
++    }
++    if (cmd == "RMD" || cmd == "XRMD") {
++        if (!resolve(s, arg, path) || path == "/" || !isDir(sd, path) || !sd->remove(path.c_str()))
++            return reply(s, "550 Cannot remove that folder (is it empty?)");
++        if (s.cwd == path || s.cwd.compare(0, path.size() + 1, path + "/") == 0)
++            s.cwd = parentOf(path);
++        setActivity("Removed folder " + path);
++        return reply(s, "250 Removed");
++    }
++    if (cmd == "RNFR") {
++        if (!resolve(s, arg, path) || path == "/" || !sd->exists(path.c_str()))
++            return reply(s, "550 No such file or folder");
++        s.renameFrom = path;
++        return reply(s, "350 Ready for RNTO");
++    }
++    if (cmd == "RNTO") {
++        std::string from = s.renameFrom;
++        s.renameFrom.clear();
++        if (from.empty())
++            return reply(s, "503 RNFR first");
++        if (!resolve(s, arg, path) || path == "/" || sd->exists(path.c_str()) || !sd->rename(from.c_str(), path.c_str()))
++            return reply(s, "553 Cannot rename it");
++        setActivity("Renamed " + from + " to " + path);
++        return reply(s, "250 Renamed");
++    }
++    reply(s, "502 Not supported: " + cmd);
++}
++
++// the commands that came in, a line each; Telnet's IAC sequences (sent with ABOR) are left out
++bool readCommands(Session &s)
++{
++    ssize_t n = recv(s.fd, buf.data(), buf.size(), 0);
++    if (n == 0 || (n < 0 && !wouldBlock())) {
++        closeSession(s);
++        return true;
++    }
++    if (n < 0)
++        return false;
++    for (ssize_t i = 0; i < n; i++) {
++        unsigned char c = buf[i];
++        if (c == 0xff) {
++            i++; // IAC and the byte after it
++            continue;
++        }
++        s.in += (char)c;
++    }
++    size_t end;
++    while (s.fd >= 0 && !s.closing && (end = s.in.find('\n')) != std::string::npos) {
++        std::string line = s.in.substr(0, end);
++        s.in.erase(0, end + 1);
++        if (!line.empty() && line.back() == '\r')
++            line.pop_back();
++        if (!line.empty())
++            command(s, line);
++    }
++    if (s.in.size() > maxLine) {
++        reply(s, "500 Line too long");
++        s.in.clear();
++    }
++    return true;
++}
++
++bool sendReplies(Session &s)
++{
++    if (s.outPos >= s.out.size()) {
++        s.out.clear();
++        s.outPos = 0;
++        if (s.closing) {
++            closeSession(s);
++            return true;
++        }
++        return false;
++    }
++    ssize_t n = send(s.fd, s.out.data() + s.outPos, s.out.size() - s.outPos, MSG_NOSIGNAL);
++    if (n < 0 && !wouldBlock()) {
++        closeSession(s);
++        return true;
++    }
++    if (n <= 0)
++        return false;
++    s.outPos += n;
++    return true;
++}
++
++// the data connection: accepted when it comes, then the transfer's bytes; true when something moved
++bool stepData(Session &s)
++{
++    bool moved = false;
++    if (s.dataFd < 0 && s.pasvFd >= 0) {
++        int fd = accept(s.pasvFd, nullptr, nullptr);
++        if (fd >= 0) {
++            nonBlocking(fd);
++            s.dataFd = fd;
++            closeFd(s.pasvFd); // one transfer for each PASV
++            s.xferAt = lv_tick_get();
++            moved = true;
++        }
++    }
++    if (s.xfer == Xfer::None)
++        return moved;
++    if (s.file) {
++        IStorage *sd = storageFn ? storageFn() : nullptr;
++        if (!sd || sd->generation() != s.gen) { // the card was pulled out or mounted again
++            dropTransfer(s, "broken off: the SD card went away");
++            reply(s, "426 The SD card went away");
++            return true;
++        }
++    }
++    if (s.dataFd < 0) {
++        if (lv_tick_elaps(s.xferAt) > dataWaitMs) {
++            dropTransfer(s, "broken off: no data connection");
++            reply(s, "425 No data connection came");
++            return true;
++        }
++        return moved;
++    }
++    if (lv_tick_elaps(s.xferAt) > stallMs) {
++        dropTransfer(s, "broken off: it stopped moving");
++        reply(s, "426 The transfer stopped moving");
++        return true;
++    }
++    if (s.xfer == Xfer::Stor || s.xfer == Xfer::Appe) {
++        ssize_t n = recv(s.dataFd, buf.data(), buf.size(), 0);
++        if (n == 0) {
++            finishTransfer(s);
++            return true;
++        }
++        if (n < 0) {
++            if (wouldBlock())
++                return moved;
++            dropTransfer(s, "broken off");
++            reply(s, "426 Upload broken off");
++            return true;
++        }
++        if (s.file->write(buf.data(), n) != (int32_t)n) {
++            dropTransfer(s, "failed: SD card full?");
++            reply(s, "452 Cannot write " + s.name + ": is the SD card full?");
++            return true;
++        }
++        s.done += n;
++        s.xferAt = lv_tick_get();
++        progress(s);
++        return true;
++    }
++    // sending: a listing (all in data), or a file a chunk at a time
++    if (s.dataPos >= s.data.size()) {
++        if (s.xfer == Xfer::Retr && s.left) {
++            int32_t n = s.file->read(buf.data(), std::min<uint64_t>(buf.size(), s.left));
++            if (n <= 0) {
++                dropTransfer(s, "failed: cannot read it");
++                reply(s, "451 Cannot read " + s.name);
++                return true;
++            }
++            s.data.assign(buf.data(), n);
++            s.dataPos = 0;
++            s.left -= n;
++            progress(s);
++        } else {
++            finishTransfer(s);
++            return true;
++        }
++    }
++    ssize_t n = send(s.dataFd, s.data.data() + s.dataPos, s.data.size() - s.dataPos, MSG_NOSIGNAL);
++    if (n < 0 && !wouldBlock()) {
++        dropTransfer(s, "broken off");
++        reply(s, "426 Transfer broken off");
++        return true;
++    }
++    if (n <= 0)
++        return moved;
++    s.dataPos += n;
++    s.xferAt = lv_tick_get();
++    return true;
++}
++
++bool acceptNew(void)
++{
++    bool any = false;
++    for (;;) {
++        struct sockaddr_in addr = {};
++        socklen_t len = sizeof(addr);
++        int fd = accept(listenFd, (struct sockaddr *)&addr, &len);
++        if (fd < 0)
++            break;
++        any = true;
++        Session *slot = nullptr;
++        for (Session &s : sessions)
++            if (s.fd < 0) {
++                slot = &s;
++                break;
++            }
++        if (!slot) {
++            const char busy[] = "421 Too many connections, try again later\r\n";
++            send(fd, busy, sizeof(busy) - 1, MSG_NOSIGNAL);
++            close(fd);
++            continue;
++        }
++        nonBlocking(fd);
++        *slot = Session();
++        slot->fd = fd;
++        slot->last = lv_tick_get();
++        slot->peer = addr.sin_family == AF_INET ? addr.sin_addr.s_addr : 0;
++        reply(*slot, code.empty() ? "220 WSHTF FTP: the SD card, any user name, no password"
++                                  : "220 WSHTF FTP: the SD card, any user name and the password");
++    }
++    return any;
++}
++} // namespace
++
++bool start(IStorage *(*storage)(void), const std::string &password)
++{
++    stop();
++    storageFn = storage;
++    code = password;
++    logLines.clear();
++    logProgress = false;
++    logVer++;
++    buf.resize(chunk);
++    for (int p : {21, 2121}) {
++        int fd = socket(AF_INET, SOCK_STREAM, 0);
++        if (fd < 0)
++            return false;
++        int one = 1;
++        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++        struct sockaddr_in addr = {};
++        addr.sin_family = AF_INET;
++        addr.sin_port = htons(p);
++        addr.sin_addr.s_addr = htonl(INADDR_ANY);
++        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(fd, 4) == 0) {
++            nonBlocking(fd);
++            listenFd = fd;
++            portNo = p;
++            ILOG_INFO("FTP: server on port %d", p);
++            return true;
++        }
++        close(fd);
++    }
++    ILOG_WARN("FTP: no port for the server");
++    return false;
++}
++
++void stop(void)
++{
++    for (Session &s : sessions)
++        if (s.fd >= 0)
++            closeSession(s);
++    if (listenFd >= 0)
++        close(listenFd);
++    listenFd = -1;
++    portNo = 0;
++    std::vector<char>().swap(buf);
++}
++
++bool running(void)
++{
++    return listenFd >= 0;
++}
++
++int port(void)
++{
++    return portNo;
++}
++
++int clients(void)
++{
++    int n = 0;
++    for (const Session &s : sessions)
++        n += s.fd >= 0 && s.loggedIn;
++    return n;
++}
++
++bool poll(uint32_t budgetMs)
++{
++    if (listenFd < 0)
++        return false;
++    uint32_t start = lv_tick_get();
++    bool any = false;
++    for (;;) {
++        bool moved = acceptNew();
++        for (Session &s : sessions) {
++            if (s.fd < 0)
++                continue;
++            bool did = false;
++            if (!s.closing)
++                did |= readCommands(s);
++            if (s.fd >= 0)
++                did |= stepData(s);
++            if (s.fd >= 0)
++                did |= sendReplies(s);
++            if (did && s.fd >= 0)
++                s.last = lv_tick_get();
++            moved |= did;
++        }
++        any |= moved;
++        if (!moved || lv_tick_elaps(start) >= budgetMs)
++            break;
++    }
++    for (Session &s : sessions)
++        if (s.fd >= 0 && s.xfer == Xfer::None && lv_tick_elaps(s.last) > idleMs)
++            closeSession(s);
++    return any;
++}
++
++bool activityChanged(void)
++{
++    bool changed = actNew;
++    actNew = false;
++    return changed;
++}
++
++const std::string &activity(void)
++{
++    return act;
++}
++
++const std::deque<std::string> &opLog(void)
++{
++    return logLines;
++}
++
++uint32_t opLogVersion(void)
++{
++    return logVer;
++}
++} // namespace ftpd
++
++#else
++
++namespace ftpd
++{
++static const std::string none;
++static const std::deque<std::string> noLines;
++bool start(IStorage *(*)(void), const std::string &)
++{
++    return false;
++}
++void stop(void) {}
++bool running(void)
++{
++    return false;
++}
++int port(void)
++{
++    return 0;
++}
++int clients(void)
++{
++    return 0;
++}
++bool poll(uint32_t)
++{
++    return false;
++}
++bool activityChanged(void)
++{
++    return false;
++}
++const std::string &activity(void)
++{
++    return none;
++}
++const std::deque<std::string> &opLog(void)
++{
++    return noLines;
++}
++uint32_t opLogVersion(void)
++{
++    return 0;
++}
++} // namespace ftpd
++
++#endif
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -34,6 +34,7 @@
+ #include "comms/BtShare.h"
+ #include "comms/UsbSdMsc.h"
+ #include "comms/WebBrowser.h"
++#include "comms/FtpdServer.h"
+ #include "comms/WuiServer.h"
+ #include "storage/IStorage.h"
+ #include "storage/MapStorage.h"
+@@ -270,7 +271,8 @@
+     if (btKeyboardKey(key) || TFTView_320x240::lockKey(indev, key) || TFTView_320x240::mapKey(indev, key) ||
+         TFTView_320x240::lovedOnesKey(indev, key) ||
+         TFTView_320x240::notesKey(indev, key) || TFTView_320x240::usbCopyKey(indev, key) ||
+-        TFTView_320x240::wuiKey(indev, key) || TFTView_320x240::btFilesKey(indev, key) ||
++        TFTView_320x240::wuiKey(indev, key) || TFTView_320x240::ftpKey(indev, key) ||
++        TFTView_320x240::btFilesKey(indev, key) ||
+         TFTView_320x240::browserKey(indev, key))
+         return 0; // used up
+     bool slide = key == 'a' || key == 'A' || key == 'd' || key == 'D';
+@@ -329,6 +331,7 @@
+     TFTView_320x240::notesEncoder(indev, data);
+     TFTView_320x240::usbCopyEncoder(indev, data);
+     TFTView_320x240::wuiEncoder(indev, data);
++    TFTView_320x240::ftpEncoder(indev, data);
+     TFTView_320x240::browserEncoder(indev, data);
+     TFTView_320x240::btFilesEncoder(indev, data);
+     // the key held down, kept on every read (also when the focus isn't on a board), so a key counts once when
+@@ -26624,6 +26627,390 @@
+     lv_timer_resume(wuiApp.timer);
+ }
+ 
++// "FTP": the SD card over FTP, like the WUI but for an FTP app (FileZilla, a phone's file manager, a
++// computer's file browser) instead of a web browser. The same WiFi as the WUI: its own hotspot, for which
++// Bluetooth goes off first and closing restarts the T-Deck to bring it back (a first page says so before
++// anything happens); WiFi the firmware has on already (and the simulator's computer) is used as it is. The
++// first page asks how: secure (the password, made at the first start, is the hotspot's and the FTP login's,
++// with any user name) or without passwords at all (an open hotspot, and every user name gets in without a
++// password). The QR code joins the hotspot, and once someone is on it gives the ftp:// address (with the
++// login). While it serves, a box at the bottom shows the file operations, a line each, the newest at the
++// bottom like a terminal
++static struct {
++    lv_obj_t *button, *panel, *secureBtn, *openBtn, *net, *codeTitle, *code, *help, *url, *devices, *act, *keys, *qr;
++    lv_obj_t *logBox, *log; // the file operations, scrolling up like a terminal
++    uint32_t logVer;
++    lv_timer_t *timer;
++    std::string password, apSsid, qrText, error;
++    WuiStage stage;
++    bool shared;     // on WiFi that was on already: no hotspot of our own, no restart
++    bool open;       // no passwords: an open hotspot, no password for the login
++    bool restarting; // closed, waiting for the restart
++    uint32_t lastRefresh;
++} ftpApp;
++
++// what the screen shows, from the stage, the WiFi and the server now
++static void ftpRefresh(void)
++{
++    ftpApp.lastRefresh = lv_tick_get();
++    bool on = ftpApp.stage == eWuiOn && ftpApp.error.empty();
++    std::string ip = on && ftpd::running() ? wui::ip() : "";
++    std::string net, url, qr, help, keys;
++    char text[160];
++    if (ftpApp.restarting) {
++        net = _("Restarting...");
++    } else if (ftpApp.stage == eWuiAsk) {
++        net = ftpApp.shared ? _("FTP shows the SD card to an FTP app, on the WiFi that is on already.")
++                            : _("FTP makes its own WiFi hotspot and shows the SD card to an FTP app. "
++                                "Bluetooth goes off for it, and the T-Deck restarts when you close FTP.");
++        net += "\n";
++        net += ftpApp.shared ? _("Secure: the FTP login needs a password. No passwords: anyone on the network "
++                                 "can use the SD card.")
++                             : _("Secure: WiFi and FTP login need a password. No passwords: anyone nearby can "
++                                 "use the SD card.");
++        keys = _("Enter/S secure, N no passwords, Esc back");
++    } else if (ftpApp.stage == eWuiBluetoothOff) {
++        net = _("Turning Bluetooth off...");
++        keys = _("Esc closes and restarts the T-Deck");
++    } else {
++        if (!ftpApp.error.empty()) {
++            net = ftpApp.error;
++        } else if (ftpApp.shared) {
++#ifdef ARCH_PORTDUINO
++            net = _("On this computer's network");
++#else
++            net = ip.empty() ? _("Meshtastic's WiFi, not connected yet") : _("On Meshtastic's WiFi");
++#endif
++        } else {
++            lv_snprintf(text, sizeof(text), ftpApp.open ? _("Open hotspot %s") : _("Hotspot %s"), ftpApp.apSsid.c_str());
++            net = text;
++        }
++        keys = ftpApp.shared || !wuiRestart ? _("Esc closes") : _("Esc closes, then restarts");
++    }
++    std::string host;
++    if (!ip.empty()) {
++        host = ip;
++        if (ftpd::port() != 21)
++            host += ":" + std::to_string(ftpd::port());
++        url = "ftp://" + host;
++    }
++    if (on && !ftpApp.shared && wui::stations() == 0) {
++        qr = ftpApp.open ? "WIFI:T:nopass;S:" + ftpApp.apSsid + ";;"
++                         : "WIFI:T:WPA;S:" + ftpApp.apSsid + ";P:" + ftpApp.password + ";;";
++        help = _("Scan to join the hotspot, then use an FTP app");
++    } else if (!url.empty()) {
++        qr = ftpApp.open ? url + "/" : "ftp://wshtf:" + ftpApp.password + "@" + host + "/";
++        help = _("Connect an FTP app (passive mode) to the address below");
++    }
++    // serving: the log box takes the bottom, the keys go below the help
++    bool showLog = ftpApp.stage == eWuiOn && !ftpApp.restarting;
++    if (showLog && !keys.empty()) {
++        help = help.empty() ? keys : help + "\n" + keys;
++        keys.clear();
++    }
++    lv_obj_set_hidden(ftpApp.logBox, !showLog);
++    lv_obj_set_hidden(ftpApp.act, showLog);
++    wuiSetText(ftpApp.net, net);
++    wuiSetText(ftpApp.help, help);
++    wuiSetText(ftpApp.url, url);
++    // how many are connected: on our hotspot the devices on it, on shared WiFi the FTP apps logged in
++    std::string devices;
++    if (on && ftpd::running()) {
++        int n = ftpApp.shared ? ftpd::clients() : wui::stations();
++        lv_snprintf(text, sizeof(text), _("Connected: %d"), n);
++        devices = text;
++    }
++    wuiSetText(ftpApp.devices, devices);
++    // the address in a smaller font when it doesn't fit next to the count (a long address and port)
++    lv_point_t urlSize, devSize;
++    lv_text_get_size(&urlSize, url.c_str(), &ui_font_montserrat_16, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
++    lv_text_get_size(&devSize, devices.c_str(), lv_obj_get_style_text_font(ftpApp.devices, LV_PART_MAIN), 0, 0,
++                     LV_COORD_MAX, LV_TEXT_FLAG_NONE);
++    const lv_font_t *urlFont = devices.empty() || urlSize.x + devSize.x + 12 <= lv_obj_get_width(ftpApp.url)
++                                   ? &ui_font_montserrat_16
++                                   : &ui_font_montserrat_14;
++    if (lv_obj_get_style_text_font(ftpApp.url, LV_PART_MAIN) != urlFont)
++        lv_obj_set_style_text_font(ftpApp.url, urlFont, LV_PART_MAIN | LV_STATE_DEFAULT);
++    wuiSetText(ftpApp.keys, keys);
++    wuiSetText(ftpApp.codeTitle, !on             ? ""
++                                 : ftpApp.open   ? _("No passwords at all")
++                                 : ftpApp.shared ? _("Password, any user name:")
++                                                 : _("WiFi and FTP password, any user name:"));
++    wuiSetText(ftpApp.code, on && !ftpApp.open ? ftpApp.password : "");
++    // the text of the first page takes the whole width, as there's no QR code next to it yet
++    lv_obj_t *panel = ftpApp.panel;
++    int32_t netW = ftpApp.stage == eWuiAsk ? lv_obj_get_width(panel) - 16 : lv_obj_get_x(ftpApp.qr) - 14;
++    if (lv_obj_get_width(ftpApp.net) != netW)
++        lv_obj_set_width(ftpApp.net, netW);
++    if (qr != ftpApp.qrText) {
++        ftpApp.qrText = qr;
++        if (!qr.empty())
++            lv_qrcode_update(ftpApp.qr, qr.c_str(), qr.size());
++        lv_obj_set_hidden(ftpApp.qr, qr.empty());
++    }
++    bool asking = ftpApp.stage == eWuiAsk && !ftpApp.restarting;
++    lv_obj_set_hidden(ftpApp.secureBtn, !asking);
++    lv_obj_set_hidden(ftpApp.openBtn, !asking);
++}
++
++// the hotspot (unless WiFi was on already), then the server
++static void ftpServe(void)
++{
++    ftpApp.stage = eWuiOn;
++    ftpApp.error.clear();
++    std::string password = ftpApp.open ? "" : ftpApp.password;
++    if (!ftpApp.shared && !wui::startHotspot(ftpApp.apSsid.c_str(), password.c_str()))
++        ftpApp.error = _("The WiFi hotspot can't start");
++    else if (!ftpd::start(sdCard, password))
++        ftpApp.error = _("The FTP server can't start");
++    wuiSetText(ftpApp.act, "");
++    ftpRefresh();
++}
++
++// the first page answered (open: without passwords): Bluetooth off (where the firmware can do that), then the
++// hotspot
++static void ftpStart(bool open)
++{
++    if (ftpApp.stage != eWuiAsk || ftpApp.restarting)
++        return;
++    ftpApp.open = open;
++    if (ftpApp.shared)
++        ftpServe();
++    else if (wuiBluetoothOffDone && !wuiBluetoothOffDone()) {
++        ftpApp.stage = eWuiBluetoothOff;
++        ftpRefresh();
++    } else {
++        ftpServe();
++    }
++}
++
++static void ftpClose(void)
++{
++    if (ftpApp.restarting)
++        return;
++    ftpd::stop();
++    wui::stopWifi();
++    if (ftpApp.stage != eWuiAsk && !ftpApp.shared && wuiRestart) {
++        // Bluetooth is off until the restart
++        ftpApp.restarting = true;
++        ftpRefresh();
++        wuiRestart();
++        return;
++    }
++    lv_timer_pause(ftpApp.timer);
++    lv_obj_set_hidden(ftpApp.panel, true);
++    lv_group_focus_obj(ftpApp.button);
++}
++
++// the server's work in slices, waiting for Bluetooth to go off, the screen every half second
++static void ftpTick(lv_timer_t *timer)
++{
++    if (ftpApp.stage == eWuiBluetoothOff && !ftpApp.restarting && wuiBluetoothOffDone())
++        ftpServe();
++    ftpd::poll(30);
++    if (ftpd::activityChanged())
++        wuiSetText(ftpApp.act, ftpd::activity());
++    if (ftpd::opLogVersion() != ftpApp.logVer) {
++        ftpApp.logVer = ftpd::opLogVersion();
++        std::string text;
++        for (const std::string &line : ftpd::opLog())
++            text += (text.empty() ? "" : "\n") + line;
++        lv_label_set_text(ftpApp.log, text.empty() ? _("File operations show here") : text.c_str());
++        lv_obj_update_layout(ftpApp.logBox);
++        lv_obj_scroll_to_y(ftpApp.logBox, 1000000, LV_ANIM_OFF); // the newest line in view
++    }
++    if (lv_tick_elaps(ftpApp.lastRefresh) > 500)
++        ftpRefresh();
++}
++
++/**
++ * @brief keys: Enter (Space, S, the trackball pressed) starts it secure, N without passwords, Esc (Q) closes
++ */
++static void ftpInput(uint32_t key)
++{
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    if (k == 'q' || key == LV_KEY_ESC)
++        ftpClose();
++    else if (key == LV_KEY_ENTER || k == ' ' || k == '\r' || k == '\n' || k == 's')
++        ftpStart(false);
++    else if (k == 'n')
++        ftpStart(true);
++}
++
++static bool ftpActive(bool locked)
++{
++    return ftpApp.panel && !lv_obj_is_hidden(ftpApp.panel) && !locked;
++}
++
++bool TFTView_320x240::ftpKey(lv_indev_t *indev, uint32_t key)
++{
++    if (!ftpActive(screenLocked))
++        return false;
++    ftpInput(key);
++    return true;
++}
++
++// the trackball: pressed it's Enter
++bool TFTView_320x240::ftpEncoder(lv_indev_t *indev, lv_indev_data_t *data)
++{
++    if (!ftpActive(screenLocked))
++        return false;
++    if (data->state == LV_INDEV_STATE_PRESSED && data->key == LV_KEY_ENTER)
++        ftpInput(LV_KEY_ENTER);
++    if (data->enc_diff || data->state == LV_INDEV_STATE_PRESSED)
++        lv_display_trigger_activity(lv_display_get_default());
++    data->enc_diff = 0;
++    data->state = LV_INDEV_STATE_RELEASED;
++    data->key = 0;
++    return true;
++}
++
++// the icon: the letters FTP, in the 36 x 36 design (as the WUI's HTTP)
++static bool ftpIconShape(float x, float y)
++{
++    constexpr float half = 1.4f, top = 10 + half, bottom = 26 - half, mid = 18, letter = 8.4f, gap = 1.8f;
++    constexpr float x0 = (36 - (3 * letter + 2 * gap)) / 2;
++    auto line = [x, y](float x1, float y1, float x2, float y2) { return ucSegmentDistance(x, y, x1, y1, x2, y2) < half; };
++    float l = x0 + half, r = x0 + letter - half; // F
++    if (line(l, top, l, bottom) || line(l, top, r, top) || line(l, mid, r - 1.5f, mid))
++        return true;
++    l = x0 + letter + gap + half; // T
++    r = x0 + 2 * letter + gap - half;
++    if (line(l, top, r, top) || line((l + r) / 2, top, (l + r) / 2, bottom))
++        return true;
++    // P: the stem, and the bowl of two lines and a half circle
++    l = x0 + 2 * (letter + gap) + half;
++    float radius = (mid + 0.6f - top) / 2, cy = top + radius, bx = x0 + 2 * (letter + gap) + letter - half - radius;
++    if (line(l, top, l, bottom) || line(l, top, bx, top) || line(l, cy + radius, bx, cy + radius))
++        return true;
++    return x >= bx && fabsf(std::hypot(x - bx, y - cy) - radius) < half;
++}
++
++void TFTView_320x240::createFtpButton(void)
++{
++    static lv_image_dsc_t icon;
++    ftpApp.button = createAppTile(shapeIcon(icon, ftpIconShape), _("FTP"), ui_event_ftp);
++}
++
++/**
++ * @brief FTP over the whole screen, laid out as the WUI: the title and close on top, below them the text of
++ *        the stage (with the buttons on the first page) and the QR code on the right; then the password, the
++ *        address, and the log of the file operations
++ */
++void TFTView_320x240::createFtp(void)
++{
++    lv_obj_t *panel = ftpApp.panel = lv_obj_create(objects.main_screen);
++    lv_obj_set_pos(panel, 0, 0);
++    lv_obj_set_size(panel, LV_PCT(100), LV_PCT(100));
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_update_layout(panel);
++    int32_t w = lv_obj_get_width(panel), h = lv_obj_get_height(panel);
++
++    constexpr int32_t gap = 6, bh = 28, qrSize = 112, qrQuiet = 4;
++    int32_t qrX = w - gap - qrSize - 2 * qrQuiet, textW = qrX - 2 * gap;
++    lv_obj_t *title = lv_label_create(panel);
++    lv_label_set_text(title, _("FTP: the SD card over FTP"));
++    lv_obj_set_style_text_font(title, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(title, gap + 2, gap + 6);
++    auto noKeys = [](lv_event_t *e) {}; // the keys go to ftpInput (ftpKey)
++    kcButton(panel, "X", w - gap - 36, gap, 36, bh, [](lv_event_t *e) { ftpClose(); }, noKeys);
++
++    ftpApp.qr = lv_qrcode_create(panel);
++    lv_qrcode_set_size(ftpApp.qr, qrSize);
++    lv_qrcode_set_dark_color(ftpApp.qr, lv_color_black());
++    lv_qrcode_set_light_color(ftpApp.qr, lv_color_white());
++    lv_obj_set_style_border_color(ftpApp.qr, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(ftpApp.qr, qrQuiet, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(ftpApp.qr, qrX, 40);
++    lv_obj_set_hidden(ftpApp.qr, true);
++
++    ftpApp.net = ecLabel(panel, "", gap + 2, 42, textW);
++    lv_label_set_long_mode(ftpApp.net, LV_LABEL_LONG_WRAP);
++    ftpApp.secureBtn = kcButton(panel, _("Secure"), gap, 160, 100, bh, [](lv_event_t *e) { ftpStart(false); }, noKeys);
++    ftpApp.openBtn =
++        kcButton(panel, _("No passwords"), 2 * gap + 100, 160, 130, bh, [](lv_event_t *e) { ftpStart(true); }, noKeys);
++    ftpApp.codeTitle = ecLabel(panel, "", gap + 2, 76, textW);
++    ftpApp.code = ecLabel(panel, "", gap + 2, 90, textW);
++    lv_obj_set_style_text_font(ftpApp.code, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(ftpApp.code, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
++    ftpApp.help = ecLabel(panel, "", gap + 2, 116, textW);
++    lv_label_set_long_mode(ftpApp.help, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_color(ftpApp.help, lv_color_hex(0xffa0a0a0), LV_PART_MAIN | LV_STATE_DEFAULT);
++    ftpApp.url = ecLabel(panel, "", gap + 2, 166, w - 2 * gap - 4);
++    lv_obj_set_style_text_font(ftpApp.url, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(ftpApp.url, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
++    // the number of connected devices, right of the address
++    ftpApp.devices = lv_label_create(panel);
++    lv_label_set_text(ftpApp.devices, "");
++    lv_obj_set_align(ftpApp.devices, LV_ALIGN_TOP_RIGHT);
++    lv_obj_set_pos(ftpApp.devices, -(gap + 2), 169);
++    lv_obj_set_style_text_color(ftpApp.devices, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
++    ftpApp.act = ecLabel(panel, "", gap + 2, 192, w - 2 * gap - 4);
++    // the log: three lines in view, it scrolls (also with a finger) to the older ones
++    constexpr int32_t logY = 186;
++    lv_obj_t *box = ftpApp.logBox = lv_obj_create(panel);
++    lv_obj_remove_style_all(box);
++    lv_obj_set_pos(box, gap, logY);
++    lv_obj_set_size(box, w - 2 * gap, h - gap - logY);
++    lv_obj_set_style_bg_color(box, lv_color_hex(0xff0e1013), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(box, lv_color_hex(0xff3a4049), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(box, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(box, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_hor(box, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_ver(box, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scroll_dir(box, LV_DIR_VER);
++    lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
++    lv_obj_set_click_focusable(box, false);
++    lv_obj_set_scroll_elastic(box, false);
++    lv_obj_set_hidden(box, true);
++    ftpApp.log = lv_label_create(box);
++    lv_obj_set_width(ftpApp.log, LV_PCT(100));
++    lv_label_set_long_mode(ftpApp.log, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(ftpApp.log, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(ftpApp.log, lv_color_hex(0xffd0d4da), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(ftpApp.log, _("File operations show here"));
++    ftpApp.logVer = ftpd::opLogVersion();
++    ftpApp.keys = ecLabel(panel, "", gap + 2, h - gap - 14, w - 2 * gap - 4);
++    lv_obj_set_style_text_color(ftpApp.keys, lv_color_hex(0xffa0a0a0), LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    ftpApp.timer = lv_timer_create(ftpTick, 5, NULL);
++    lv_timer_pause(ftpApp.timer);
++}
++
++void TFTView_320x240::ui_event_ftp(lv_event_t *e)
++{
++    if (!ftpApp.panel)
++        THIS->createFtp();
++    if (ftpApp.password.empty()) {
++#ifdef ESP_PLATFORM
++        uint32_t r = esp_random();
++#else
++        std::random_device rd;
++        uint32_t r = rd();
++#endif
++        char text[16];
++        lv_snprintf(text, sizeof(text), "%08u", (unsigned)(r % 100000000u));
++        ftpApp.password = text;
++        lv_snprintf(text, sizeof(text), "WSHTF-%04X", (unsigned)(THIS->getMyNodeNum() & 0xffff));
++        ftpApp.apSsid = text;
++    }
++    ftpApp.qrText.clear();
++    ftpApp.error.clear();
++    lv_obj_set_hidden(ftpApp.qr, true);
++    lv_obj_set_hidden(ftpApp.panel, false);
++    lv_obj_move_foreground(ftpApp.panel);
++    ftpApp.shared = wui::wifiShared();
++    ftpApp.stage = eWuiAsk; // secure or without passwords
++    wuiSetText(ftpApp.act, ftpApp.shared ? "" : wuiLastRestart());
++    ftpRefresh();
++    lv_timer_resume(ftpApp.timer);
++}
++
+ // "Bluetooth": files over Bluetooth Low Energy, with other T-Decks and with the Bluetooth files web page
+ // (Chrome). While it's open the T-Deck takes Bluetooth over from Meshtastic (the phone's link pauses, and
+ // comes back when it closes) and is visible under its name; whoever wants its files gives the code on its
+@@ -37629,6 +38016,7 @@
+     createAppTile(shapeIcon(btKeyboardIcon, btKeyboardIconShape), _("BT keyboard"), btKeyboardOpen);
+     beginAppFolder(&fileTransferFolder, shapeIcon(fileTransferIcon, fileTransferIconShape), _("File transfer"));
+     createWuiButton();
++    createFtpButton();
+     createBtFilesButton();
+     createUsbSdTile();
+     createUsbCopyButton();
