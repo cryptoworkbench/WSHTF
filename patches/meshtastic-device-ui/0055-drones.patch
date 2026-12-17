@@ -1,0 +1,726 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+index 76b50dcd1da249fdc70c668010d1a63f9fd4cdb1..b62cae59611cf531480df0c40a9064f618a4f529 100644
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -31270,6 +31270,713 @@ static void createPingPongTile(void)
+ 
+ #undef pp
+ 
++// "Drones": a formation of crystal drones sweeps from side to side above a rocky plain, a step lower at
++// each side, faster the fewer are left, and drops sparks. Drive your rover left and right and shoot them
++// down (one shot in the air at a time); three rocks give cover and wear away. A drone that reaches the
++// ground ends the game. Each cleared wave starts a little lower; three lives, the best score is saved
++
++static const char *dnFile = "/prefs/uidrones.dat";
++constexpr uint32_t dnTickMs = 20;
++constexpr int dnCols = 8, dnRows = 5, dnCellW = 20, dnCellH = 14;
++constexpr int dnRocks = 3, dnRockCols = 8, dnRockRows = 5, dnRockCell = 3;
++constexpr int dnShots = 3;
++static const uint32_t dnColors[3] = {0xffb07ce8, 0xff4fc3b8, 0xffe8b04a}; // the top row, the next two, the lowest two
++static const uint8_t dnPoints[3] = {30, 20, 10};
++
++struct DrShot {
++    bool on;
++    int16_t x, y;
++};
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct DronesState {
++    uint8_t alive[dnRows][dnCols];
++    int left;                                // drones still flying
++    int16_t fx, fy;                          // the formation's top left on the field
++    int8_t fdir;                             // 1 to the right, -1 to the left
++    uint8_t frame;                           // their wings, flapping with each step
++    uint32_t moveMs, fireMs;                 // since the last step, the last spark
++    int16_t me, meTarget;                    // the rover's middle (x)
++    DrShot bolt;                             // your shot
++    DrShot spark[dnShots];                   // theirs
++    uint8_t rock[dnRocks][dnRockRows][dnRockCols];
++    int16_t burstX, burstY;                  // a drone just hit
++    uint32_t burstMs;
++    uint32_t score, best;
++    uint8_t lives, wave;
++    uint8_t phase, resume;                   // 0 ready, 1 playing, 2 paused, 3 over, 4 hit, 5 wave cleared
++    uint32_t phaseMs;
++    lv_timer_t *timer;                       // paused while the game is closed
++    lv_obj_t *panel, *field, *status, *close, *startButton, *newButton;
++    std::vector<lv_obj_t *> chain;           // the focus order
++    int32_t fw, fh, meY, rockY;
++};
++static lv_obj_t *dnTile; // the app tile
++static DronesState *dnStatePtr;
++#define dn (psramState(dnStatePtr))
++
++static int dnKind(int row)
++{
++    return row == 0 ? 0 : row < 3 ? 1 : 2;
++}
++
++static void loadDn(void)
++{
++    File file = fileSystem.open(dnFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        file.close();
++        unsigned best;
++        if (sscanf(head.c_str(), "%u", &best) == 1)
++            dn.best = best;
++    }
++}
++
++static void saveDn(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(dnFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", dnFile);
++        return;
++    }
++    char buf[16];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u\n", (unsigned)dn.best);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++static void dnKeepBest(void)
++{
++    if (dn.score > dn.best) {
++        dn.best = dn.score;
++        saveDn();
++    }
++}
++
++static int16_t dnRockX(int i)
++{
++    return dn.fw * (i + 1) / (dnRocks + 1) - dnRockCols * dnRockCell / 2;
++}
++
++// a new formation, a little lower each wave; the shots gone
++static void dnNewWave(void)
++{
++    memset(dn.alive, 1, sizeof(dn.alive));
++    dn.left = dnRows * dnCols;
++    dn.fx = (dn.fw - dnCols * dnCellW) / 2;
++    dn.fy = 18 + std::min(4, (int)dn.wave - 1) * 6;
++    dn.fdir = 1;
++    dn.moveMs = dn.fireMs = 0;
++    dn.bolt.on = false;
++    for (auto &s : dn.spark)
++        s.on = false;
++}
++
++static void dnNewRocks(void)
++{
++    for (int i = 0; i < dnRocks; i++)
++        for (int r = 0; r < dnRockRows; r++)
++            for (int c = 0; c < dnRockCols; c++) {
++                bool corner = r == 0 && (c == 0 || c == dnRockCols - 1);
++                bool arch = r >= dnRockRows - 2 && c >= 3 && c <= 4;
++                dn.rock[i][r][c] = !corner && !arch;
++            }
++}
++
++static void resetDn(void)
++{
++    dn.score = 0;
++    dn.lives = 3;
++    dn.wave = 1;
++    dn.phase = 0;
++    dn.me = dn.meTarget = dn.fw / 2;
++    dn.burstMs = 0;
++    dnNewWave();
++    dnNewRocks();
++    if (dn.field)
++        lv_obj_invalidate(dn.field);
++}
++
++static void dnShowStatus(void)
++{
++    if (!dn.panel)
++        return;
++    static const char *phaseNames[] = {"Ready", "", "Paused", "Game over", "Hit!", "Wave cleared!"};
++    char buf[120];
++    lv_snprintf(buf, sizeof(buf), _("Score %u\nBest %u\nLives %u\nWave %u\n%s"), (unsigned)dn.score, (unsigned)dn.best,
++                (unsigned)dn.lives, (unsigned)dn.wave, _(phaseNames[dn.phase]));
++    lv_label_set_text(dn.status, buf);
++    bool running = dn.phase == 1 || dn.phase == 4 || dn.phase == 5;
++    lv_label_set_text(lv_obj_get_child(dn.startButton, 0), running ? _("Pause") : dn.phase == 3 ? _("Again") : _("Start"));
++}
++
++static void dnStartPause(void)
++{
++    if (dn.phase == 3)
++        resetDn();
++    if (dn.phase == 0) {
++        dn.phase = 1;
++    } else if (dn.phase == 1 || dn.phase == 4 || dn.phase == 5) {
++        dn.resume = dn.phase;
++        dn.phase = 2;
++    } else if (dn.phase == 2) {
++        dn.phase = dn.resume ? dn.resume : 1;
++    }
++    dnShowStatus();
++}
++
++static void dnFire(void)
++{
++    if (dn.phase != 1 || dn.bolt.on)
++        return;
++    dn.bolt = {true, dn.me, (int16_t)(dn.meY - 8)};
++}
++
++static void dnInvalidateArea(int32_t x1, int32_t y1, int32_t x2, int32_t y2)
++{
++    lv_area_t a;
++    lv_obj_get_coords(dn.field, &a);
++    lv_area_t r = {a.x1 + x1, a.y1 + y1, a.x1 + x2, a.y1 + y2};
++    lv_obj_invalidate_area(dn.field, &r);
++}
++
++static void dnInvalidateShot(const DrShot &s)
++{
++    if (s.on)
++        dnInvalidateArea(s.x - 2, s.y - 4, s.x + 2, s.y + 4);
++}
++
++static void dnInvalidateFormation(void)
++{
++    dnInvalidateArea(dn.fx - 2, dn.fy - 2, dn.fx + dnCols * dnCellW + 2, dn.fy + dnRows * dnCellH + 2);
++}
++
++// a shot meets a rock: that square and maybe one next to it crumble
++static bool dnHitRock(int16_t x, int16_t y)
++{
++    int ry = (y - dn.rockY) / dnRockCell;
++    if (y < dn.rockY || ry >= dnRockRows)
++        return false;
++    for (int i = 0; i < dnRocks; i++) {
++        int rx0 = dnRockX(i);
++        if (x < rx0 || x >= rx0 + dnRockCols * dnRockCell)
++            continue;
++        int rc = (x - rx0) / dnRockCell;
++        if (!dn.rock[i][ry][rc])
++            return false;
++        dn.rock[i][ry][rc] = 0;
++        int nc = rc + (lv_rand(0, 1) ? 1 : -1);
++        if (nc >= 0 && nc < dnRockCols)
++            dn.rock[i][ry][nc] = 0;
++        dnInvalidateArea(rx0 - 1, dn.rockY - 1, rx0 + dnRockCols * dnRockCell + 1, dn.rockY + dnRockRows * dnRockCell + 1);
++        return true;
++    }
++    return false;
++}
++
++// the formation's lowest drones grind away the rocks they pass
++static void dnGrindRocks(void)
++{
++    int lowest = -1;
++    for (int r = dnRows - 1; r >= 0 && lowest < 0; r--)
++        for (int c = 0; c < dnCols; c++)
++            if (dn.alive[r][c])
++                lowest = r;
++    if (lowest < 0)
++        return;
++    int bottom = dn.fy + lowest * dnCellH + dnCellH - 2;
++    if (bottom < dn.rockY)
++        return;
++    for (int r = 0; r <= lowest; r++)
++        for (int c = 0; c < dnCols; c++) {
++            if (!dn.alive[r][c])
++                continue;
++            int x1 = dn.fx + c * dnCellW + 3, x2 = x1 + dnCellW - 6, y2 = dn.fy + r * dnCellH + dnCellH - 2;
++            for (int i = 0; i < dnRocks; i++)
++                for (int rr = 0; rr < dnRockRows; rr++)
++                    for (int rc = 0; rc < dnRockCols; rc++) {
++                        int cx = dnRockX(i) + rc * dnRockCell, cy = dn.rockY + rr * dnRockCell;
++                        if (cx + dnRockCell > x1 && cx < x2 && cy < y2)
++                            dn.rock[i][rr][rc] = 0;
++                    }
++        }
++}
++
++// one step of the formation: sideways, or down and back at a side
++static void dnStep(void)
++{
++    int lo = dnCols, hi = -1, lowest = -1;
++    for (int r = 0; r < dnRows; r++)
++        for (int c = 0; c < dnCols; c++)
++            if (dn.alive[r][c]) {
++                lo = std::min(lo, c);
++                hi = std::max(hi, c);
++                lowest = std::max(lowest, r);
++            }
++    if (hi < 0)
++        return;
++    dnInvalidateFormation();
++    int nx = dn.fx + dn.fdir * 4;
++    if (nx + lo * dnCellW + 2 < 2 || nx + (hi + 1) * dnCellW - 2 > dn.fw - 2) {
++        dn.fy += 8;
++        dn.fdir = -dn.fdir;
++    } else {
++        dn.fx = nx;
++    }
++    dn.frame ^= 1;
++    dnGrindRocks();
++    dnInvalidateFormation();
++    if (dn.fy + lowest * dnCellH + dnCellH - 2 >= dn.meY - 5) { // they've landed
++        dn.lives = 0;
++        dn.phase = 3;
++        dnKeepBest();
++        lv_obj_invalidate(dn.field);
++        dnShowStatus();
++    }
++}
++
++// a drone low in a column with drones drops a spark
++static void dnDropSpark(void)
++{
++    int cols[dnCols], n = 0;
++    for (int c = 0; c < dnCols; c++)
++        for (int r = 0; r < dnRows; r++)
++            if (dn.alive[r][c]) {
++                cols[n++] = c;
++                break;
++            }
++    if (!n)
++        return;
++    int c = cols[lv_rand(0, n - 1)];
++    int r = dnRows - 1;
++    while (!dn.alive[r][c])
++        r--;
++    for (auto &s : dn.spark)
++        if (!s.on) {
++            s = {true, (int16_t)(dn.fx + c * dnCellW + dnCellW / 2), (int16_t)(dn.fy + r * dnCellH + dnCellH - 2)};
++            return;
++        }
++}
++
++static void dnTick(lv_timer_t *timer)
++{
++    if (dn.burstMs) {
++        dn.burstMs = dn.burstMs > dnTickMs ? dn.burstMs - dnTickMs : 0;
++        if (!dn.burstMs)
++            dnInvalidateArea(dn.burstX - 9, dn.burstY - 8, dn.burstX + 9, dn.burstY + 8);
++    }
++    if (dn.phase == 4 || dn.phase == 5) {
++        dn.phaseMs += dnTickMs;
++        if (dn.phaseMs < (dn.phase == 4 ? 1200u : 1800u))
++            return;
++        if (dn.phase == 4 && !dn.lives) {
++            dn.phase = 3;
++            dnKeepBest();
++        } else {
++            if (dn.phase == 5) {
++                dn.wave++;
++                dnNewWave();
++            } else {
++                dn.bolt.on = false;
++                for (auto &s : dn.spark)
++                    s.on = false;
++            }
++            dn.phase = 1;
++        }
++        lv_obj_invalidate(dn.field);
++        dnShowStatus();
++        return;
++    }
++    if (dn.phase != 1)
++        return;
++
++    // the rover drives to where it was sent
++    if (dn.me != dn.meTarget) {
++        dnInvalidateArea(dn.me - 11, dn.meY - 10, dn.me + 11, dn.meY + 6);
++        int d = dn.meTarget - dn.me;
++        dn.me += std::max(-3, std::min(3, d));
++        dnInvalidateArea(dn.me - 11, dn.meY - 10, dn.me + 11, dn.meY + 6);
++    }
++
++    // the formation steps, sooner the fewer are left and in later waves
++    dn.moveMs += dnTickMs;
++    uint32_t interval = (20 + 400 * dn.left / (dnRows * dnCols)) * 10 / (9 + std::min(6, (int)dn.wave));
++    if (dn.moveMs >= interval) {
++        dn.moveMs = 0;
++        dnStep();
++        if (dn.phase != 1)
++            return;
++    }
++    dn.fireMs += dnTickMs;
++    if (dn.fireMs >= (uint32_t)std::max(350, 1100 - 90 * (int)dn.wave)) {
++        dn.fireMs = lv_rand(0, 300);
++        dnDropSpark();
++    }
++
++    // your shot: up, into a drone, a rock or out
++    if (dn.bolt.on) {
++        dnInvalidateShot(dn.bolt);
++        dn.bolt.y -= 5;
++        int c = (dn.bolt.x - dn.fx) / dnCellW, r = (dn.bolt.y - dn.fy) / dnCellH;
++        int inX = (dn.bolt.x - dn.fx) % dnCellW, inY = (dn.bolt.y - dn.fy) % dnCellH;
++        if (dn.bolt.y < 0) {
++            dn.bolt.on = false;
++        } else if (dnHitRock(dn.bolt.x, dn.bolt.y)) {
++            dn.bolt.on = false;
++        } else if (dn.bolt.x >= dn.fx && dn.bolt.y >= dn.fy && c < dnCols && r < dnRows && inX >= 3 && inX <= dnCellW - 3 &&
++                   inY <= dnCellH - 2 && dn.alive[r][c]) {
++            dn.alive[r][c] = 0;
++            dn.left--;
++            dn.bolt.on = false;
++            dn.score += dnPoints[dnKind(r)];
++            dn.burstX = dn.fx + c * dnCellW + dnCellW / 2;
++            dn.burstY = dn.fy + r * dnCellH + dnCellH / 2;
++            dn.burstMs = 160;
++            dnInvalidateFormation();
++            dnShowStatus();
++            if (!dn.left) {
++                dn.phase = 5;
++                dn.phaseMs = 0;
++                dnShowStatus();
++                return;
++            }
++        } else {
++            dnInvalidateShot(dn.bolt);
++        }
++    }
++
++    // their sparks: down, into a rock, the rover or the ground
++    for (auto &s : dn.spark) {
++        if (!s.on)
++            continue;
++        dnInvalidateShot(s);
++        s.y += 2 + (dn.wave > 3);
++        if (s.y > dn.fh - 2 || dnHitRock(s.x, s.y)) {
++            s.on = false;
++        } else if (std::abs(s.x - dn.me) <= 8 && s.y >= dn.meY - 7 && s.y <= dn.meY + 4) {
++            s.on = false;
++            dn.lives--;
++            dn.phase = 4;
++            dn.phaseMs = 0;
++            lv_obj_invalidate(dn.field);
++            dnShowStatus();
++            return;
++        } else {
++            dnInvalidateShot(s);
++        }
++    }
++}
++
++static void dnMove(int dx)
++{
++    dn.meTarget = std::max(11, std::min((int)dn.fw - 11, dn.meTarget + dx));
++}
++
++static void closeDn(void)
++{
++    if (dn.phase == 1 || dn.phase == 4 || dn.phase == 5)
++        dnStartPause();
++    dnKeepBest();
++    lv_timer_pause(dn.timer);
++    lv_obj_set_hidden(dn.panel, true);
++    lv_group_focus_obj(dnTile);
++}
++
++static void dnRect(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t color,
++                   int32_t radius = 0)
++{
++    rect->bg_color = lv_color_hex(color);
++    rect->radius = radius;
++    lv_area_t a = {x1, y1, x2, y2};
++    lv_draw_rect(layer, rect, &a);
++}
++
++static void dnTriangle(lv_layer_t *layer, uint32_t color, int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t x3, int32_t y3)
++{
++    lv_draw_triangle_dsc_t tri;
++    lv_draw_triangle_dsc_init(&tri);
++    tri.color = lv_color_hex(color);
++    tri.p[0] = {(lv_value_precise_t)x1, (lv_value_precise_t)y1};
++    tri.p[1] = {(lv_value_precise_t)x2, (lv_value_precise_t)y2};
++    tri.p[2] = {(lv_value_precise_t)x3, (lv_value_precise_t)y3};
++    lv_draw_triangle(layer, &tri);
++}
++
++// a drone around (cx, cy): a violet diamond, a teal hexagon or an amber wedge, each with a dark eye and
++// small fins that flap with each step
++static void dnDrawDrone(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, int kind, int32_t cx, int32_t cy)
++{
++    uint32_t color = dnColors[kind];
++    int32_t fin = dn.frame ? -2 : 1;
++    dnRect(layer, rect, cx - 8, cy + fin - 1, cx - 6, cy + fin + 1, color);
++    dnRect(layer, rect, cx + 6, cy + fin - 1, cx + 8, cy + fin + 1, color);
++    switch (kind) {
++    case 0:
++        dnTriangle(layer, color, cx - 5, cy, cx + 5, cy, cx, cy - 5);
++        dnTriangle(layer, color, cx - 5, cy, cx + 5, cy, cx, cy + 5);
++        break;
++    case 1:
++        dnRect(layer, rect, cx - 3, cy - 4, cx + 3, cy + 4, color);
++        dnTriangle(layer, color, cx - 3, cy - 4, cx - 3, cy + 4, cx - 6, cy);
++        dnTriangle(layer, color, cx + 3, cy - 4, cx + 3, cy + 4, cx + 6, cy);
++        break;
++    default:
++        dnTriangle(layer, color, cx - 6, cy - 4, cx + 6, cy - 4, cx, cy + 5);
++        dnRect(layer, rect, cx - 5, cy - 5, cx + 5, cy - 3, color);
++        break;
++    }
++    dnRect(layer, rect, cx - 1, cy - 1, cx + 1, cy + 1, 0xff141826, 1);
++}
++
++/**
++ * @brief draws the field: the night sky with stars, the ground, the rocks, the formation, the shots and the rover
++ */
++static void dnDrawField(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(dn.field, &a);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    dnRect(layer, &rect, a.x1, a.y1, a.x2, a.y2, 0xff0c1020, 3);
++    // stars at fixed places
++    uint32_t seed = 12345;
++    for (int i = 0; i < 36; i++) {
++        seed = seed * 1103515245u + 12345u;
++        int32_t sx = a.x1 + (seed >> 8) % dn.fw;
++        seed = seed * 1103515245u + 12345u;
++        int32_t sy = a.y1 + (seed >> 8) % (dn.rockY - 4);
++        dnRect(layer, &rect, sx, sy, sx, sy, i % 3 ? 0xff59627a : 0xffaab4cc);
++    }
++    dnRect(layer, &rect, a.x1, a.y1 + dn.meY + 6, a.x2, a.y2, 0xff3a3226, 0);
++    // the rocks
++    for (int i = 0; i < dnRocks; i++)
++        for (int r = 0; r < dnRockRows; r++)
++            for (int c = 0; c < dnRockCols; c++)
++                if (dn.rock[i][r][c]) {
++                    int32_t x = a.x1 + dnRockX(i) + c * dnRockCell, y = a.y1 + dn.rockY + r * dnRockCell;
++                    dnRect(layer, &rect, x, y, x + dnRockCell - 1, y + dnRockCell - 1, (r + c) % 2 ? 0xff8a7a68 : 0xff7a6b5a);
++                }
++    // the formation
++    if (dn.phase != 0 || dn.left) {
++        for (int r = 0; r < dnRows; r++)
++            for (int c = 0; c < dnCols; c++)
++                if (dn.alive[r][c])
++                    dnDrawDrone(layer, &rect, dnKind(r), a.x1 + dn.fx + c * dnCellW + dnCellW / 2, a.y1 + dn.fy + r * dnCellH + dnCellH / 2);
++    }
++    if (dn.burstMs) { // a hit drone breaking up
++        int32_t bx = a.x1 + dn.burstX, by = a.y1 + dn.burstY, s = dn.burstMs > 80 ? 3 : 6;
++        for (int k = 0; k < 4; k++)
++            dnRect(layer, &rect, bx + (k % 2 ? s : -s) - 1, by + (k / 2 ? s : -s) - 1, bx + (k % 2 ? s : -s) + 1, by + (k / 2 ? s : -s) + 1,
++                   0xfff2e6a0);
++    }
++    // the shots
++    if (dn.bolt.on)
++        dnRect(layer, &rect, a.x1 + dn.bolt.x - 1, a.y1 + dn.bolt.y - 3, a.x1 + dn.bolt.x, a.y1 + dn.bolt.y + 3, 0xff9ff0ff);
++    for (auto &s : dn.spark)
++        if (s.on)
++            dnRect(layer, &rect, a.x1 + s.x - 1, a.y1 + s.y - 2, a.x1 + s.x + 1, a.y1 + s.y + 2, 0xffff6a3a, 1);
++    // the rover: a body on three wheels, a cab and its gun; red while it's hit
++    int32_t mx = a.x1 + dn.me, my = a.y1 + dn.meY;
++    uint32_t body = dn.phase == 4 ? 0xffe0503c : 0xffc8d0d8;
++    dnRect(layer, &rect, mx - 1, my - 9, mx + 1, my - 3, body);
++    dnRect(layer, &rect, mx - 5, my - 4, mx + 5, my - 1, body, 2);
++    dnRect(layer, &rect, mx - 9, my - 1, mx + 9, my + 3, body, 2);
++    for (int k = -1; k <= 1; k++)
++        dnRect(layer, &rect, mx + k * 6 - 2, my + 2, mx + k * 6 + 2, my + 6, 0xff2a2e36, LV_RADIUS_CIRCLE);
++}
++
++/**
++ * @brief keys: left and right (the trackball, A D, H L) drive, Space, Enter (the trackball press), W or up
++ *        shoot (Space and Enter start too), P pauses, Esc closes; while no game runs the trackball goes to the
++ *        buttons, on them the arrows go along them, Esc goes back
++ */
++static void dnKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    // the letters act on the field also when one of the buttons has the focus
++    if (obj != dn.field && k && k < 0x80 && strchr("adwp ", (int)k)) {
++        obj = dn.field;
++        lv_group_focus_obj(dn.field);
++    }
++    if (obj == dn.field) {
++        bool running = dn.phase == 1 || dn.phase == 4 || dn.phase == 5;
++        bool arrow = key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN;
++        if (k == 'p' || (!running && (k == ' ' || k == LV_KEY_ENTER)))
++            dnStartPause();
++        else if (k == ' ' || k == LV_KEY_ENTER || k == 'w' || (running && k == LV_KEY_UP))
++            dnFire();
++        else if (k == 'a' || (running && k == LV_KEY_LEFT))
++            dnMove(-14);
++        else if (k == 'd' || (running && k == LV_KEY_RIGHT))
++            dnMove(14);
++        else if (!running && arrow)
++            lv_group_focus_obj(dn.close); // the trackball goes to the buttons while no game runs
++        else if (running && arrow)
++            ; // down does nothing in a game
++        else if (k == LV_KEY_ESC)
++            closeDn();
++        else
++            return;
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(dn.field);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        auto it = std::find(dn.chain.begin(), dn.chain.end(), obj);
++        if (it != dn.chain.end()) {
++            int32_t i = it - dn.chain.begin() + (key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++            if (i >= 0 && i < (int32_t)dn.chain.size())
++                lv_group_focus_obj(dn.chain[i]);
++        }
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *dnButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, dnKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++/**
++ * @brief Drones over the whole home panel: the field on the left, close, the score and the buttons on the right
++ */
++static void createDrones(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = dn.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, side = 66, bh = 28;
++    dn.fw = w - 3 * gap - side;
++    dn.fh = h - 2 * gap;
++    dn.meY = dn.fh - 12;
++    dn.rockY = dn.meY - 34;
++    lv_obj_t *field = dn.field = lv_obj_create(panel);
++    lv_obj_remove_style_all(field);
++    lv_obj_set_pos(field, gap, gap);
++    lv_obj_set_size(field, dn.fw, dn.fh);
++    lv_obj_set_scrollable(field, false);
++    lv_obj_set_clickable(field, true);
++    lv_obj_add_event_cb(field, dnDrawField, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        field,
++        [](lv_event_t *e) {
++            // a touch: the rover drives there and shoots; a tap while no game runs starts or goes on
++            lv_event_code_t code = lv_event_get_code(e);
++            if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING)
++                return;
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++                return; // Enter comes as a key
++            if (code == LV_EVENT_PRESSED && (dn.phase == 0 || dn.phase == 2 || dn.phase == 3)) {
++                dnStartPause();
++                return;
++            }
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(dn.field, &a);
++            dn.meTarget = std::max(11, std::min((int)dn.fw - 11, (int)(pt.x - a.x1)));
++            if (code == LV_EVENT_PRESSED)
++                dnFire();
++        },
++        LV_EVENT_ALL, NULL);
++    lv_obj_add_event_cb(field, dnKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(field, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_group_add_obj(lv_group_get_default(), field);
++
++    // right of the field: close, the score, start / pause and a new game
++    int32_t x = gap + dn.fw + gap, sw = w - x - gap;
++    dn.close = dnButton(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closeDn(); });
++    dn.status = lv_label_create(panel);
++    lv_obj_set_width(dn.status, sw);
++    lv_label_set_long_mode(dn.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(dn.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(dn.status, x + 2, gap + bh + 6);
++    dn.startButton = dnButton(panel, "", x, h - gap - 2 * bh - 6, sw, bh, [](lv_event_t *e) {
++        dnStartPause();
++        lv_group_focus_obj(dn.field);
++    });
++    dn.newButton = dnButton(panel, _("New"), x, h - gap - bh, sw, bh, [](lv_event_t *e) {
++        dnKeepBest();
++        resetDn();
++        dnStartPause();
++        lv_group_focus_obj(dn.field);
++    });
++
++    dn.chain = {field, dn.close, dn.startButton, dn.newButton};
++    loadDn();
++    resetDn();
++    dn.timer = lv_timer_create(dnTick, dnTickMs, NULL);
++    lv_timer_pause(dn.timer);
++}
++
++static void openDrones(void)
++{
++    if (!dn.panel)
++        createDrones();
++    lv_obj_set_hidden(dn.panel, false);
++    lv_obj_move_foreground(dn.panel);
++    lv_timer_resume(dn.timer);
++    dnShowStatus();
++    lv_group_focus_obj(dn.field);
++}
++
++// the icon: a diamond drone with fins above the rover's gun and a shot between them, in a 36 x 36 design
++static bool dnIconShape(float x, float y)
++{
++    if (std::fabs(x - 18) + std::fabs(y - 10) < 7.5f && std::hypot(x - 18, y - 10) > 1.8f) // the drone, its eye open
++        return true;
++    if (y >= 8.5f && y <= 11.5f && ((x >= 6 && x <= 9.5f) || (x >= 26.5f && x <= 30))) // its fins
++        return true;
++    if (x >= 17 && x <= 19 && y >= 19 && y <= 23) // the shot
++        return true;
++    if (x >= 17 && x <= 19 && y >= 25 && y <= 29) // the gun
++        return true;
++    if (y >= 28.5f && y <= 32 && x >= 9 && x <= 27) // the rover
++        return true;
++    return false;
++}
++
++static void createDronesTile(void)
++{
++    static lv_image_dsc_t icon;
++    dnTile = createAppTile(shapeIcon(icon, dnIconShape), _("Drones"), [](lv_event_t *e) { openDrones(); });
++}
++
++#undef dn
++
+ // "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
+ // squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
+ // firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
+@@ -36447,6 +37154,7 @@ void TFTView_320x240::init_screens(void)
+     createSnakeButton();
+     createHedgehogTile();
+     createPingPongTile();
++    createDronesTile();
+     createConnect4Button();
+     createSudokuButton();
+     createTrexButton();
