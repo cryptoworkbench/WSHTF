@@ -1,0 +1,873 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+index 115e8920eed63056e64857c1f4573ccee235f1ac..5969d013eddfdebdb52e130482b622ca164744df 100644
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -29919,6 +29919,860 @@ static void createBlocksTile(void)
+ 
+ #undef bk
+ 
++// "Hedgehog": a maze chase in a garden. The hedgehog eats the berries along the hedges while four foxes hunt
++// it; a mushroom makes it prickly for a while: then the foxes flee, and one it touches runs back to its den.
++// All berries eaten: the next garden, with faster foxes. Three lives, one more at 10000 points; the game is
++// kept while the app is closed, and the best score is saved
++
++static const char *hhFile = "/prefs/uihedgehog.dat";
++constexpr int hhCols = 19, hhRows = 15;
++constexpr int hhSub = 8;           // a square is this many steps
++constexpr uint32_t hhTickMs = 25;  // one step of the hedgehog per tick: 5 squares a second
++constexpr int hhFoxes = 4;
++constexpr int hhDenC = 9, hhDenR = 7, hhExitR = 5; // the den's middle, and the square just outside its gate
++// '#' hedge, '.' berry, 'o' mushroom, '-' the den's gate, ' ' open ground (the den's inside: row 7, columns
++// 8 to 10; the open ends of row 7 lead round to the other side), 'H' where the hedgehog starts
++static const char *const hhMaze[hhRows] = {
++    "###################", //
++    "#........#........#", //
++    "#o##.###.#.###.##o#", //
++    "#.................#", //
++    "#.##.#.#####.#.##.#", //
++    "#....#.......#....#", //
++    "####.#.##-##.#.####", //
++    "    ...#   #...    ", //
++    "####.#.#####.#.####", //
++    "#........#........#", //
++    "#.##.###.#.###.##.#", //
++    "#o.......H.......o#", //
++    "#.##.#.#####.#.##.#", //
++    "#....#.......#....#", //
++    "###################", //
++};
++static const int8_t hhDx[4] = {1, 0, -1, 0}, hhDy[4] = {0, 1, 0, -1}; // right, down, left, up
++static const uint32_t hhFoxColors[hhFoxes] = {0xffe2742a, 0xffc4492c, 0xffd89a3c, 0xffa8674a};
++static const int8_t hhCorner[hhFoxes][2] = {{17, 1}, {1, 1}, {17, 13}, {1, 13}}; // where each fox roams
++
++enum HhFoxMode : uint8_t { hhHunt, hhFlee, hhHome, hhDen, hhLeave };
++
++struct HhActor {
++    int16_t x, y;  // in steps; a multiple of hhSub is the middle of a square
++    int8_t dir;    // 0 right, 1 down, 2 left, 3 up, -1 standing
++    int8_t face;   // the way it looks
++    uint16_t acc;  // the part of a step not yet made, in hundredths
++};
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct HedgehogState {
++    uint8_t food[hhRows][hhCols];     // 0 nothing, 1 a berry, 2 a mushroom
++    uint8_t homeDist[hhRows][hhCols]; // squares to the den, for a fox running home
++    int foodLeft;
++    HhActor me;
++    int8_t want;                      // the way the player asked for, taken at the next square that allows it
++    HhActor fox[hhFoxes];
++    uint8_t mode[hhFoxes];
++    uint8_t phase;                    // 0 ready, 1 playing, 2 paused, 3 over, 4 caught, 5 garden cleared
++    uint32_t phaseMs;                 // how long a caught or cleared pause has lasted
++    uint32_t playMs;                  // played since this life or garden began
++    uint32_t pricklyMs;               // prickly time left
++    uint8_t eaten;                    // foxes sent home in this prickly time
++    uint32_t score, best, nextLife;
++    uint8_t lives, level;
++    lv_timer_t *timer;                // paused while the game is closed
++    lv_obj_t *panel, *board, *status, *close, *startButton, *newButton;
++    std::vector<lv_obj_t *> chain;    // the focus order
++    int32_t cell;
++};
++static lv_obj_t *hhTile; // the app tile
++static HedgehogState *hhStatePtr;
++#define hh (psramState(hhStatePtr))
++
++static char hhAt(int c, int r)
++{
++    if (r < 0 || r >= hhRows)
++        return '#';
++    return hhMaze[r][(c % hhCols + hhCols) % hhCols];
++}
++
++static bool hhIsDen(int c, int r)
++{
++    return r == hhDenR && c >= hhDenC - 1 && c <= hhDenC + 1;
++}
++
++// whether the square can be walked on; the gate and the den only by a fox going in or out
++static bool hhPassable(int c, int r, bool inner)
++{
++    char ch = hhAt(c, r);
++    if (ch == '#')
++        return false;
++    if (ch == '-' || hhIsDen((c % hhCols + hhCols) % hhCols, r))
++        return inner;
++    return true;
++}
++
++// the square an actor is on (the nearest middle)
++static int hhSquare(int v)
++{
++    return (v + hhSub / 2 + hhSub * hhCols) / hhSub - hhCols;
++}
++
++static int hhWrap(int c)
++{
++    return (c % hhCols + hhCols) % hhCols;
++}
++
++static bool hhAtMiddle(const HhActor &a)
++{
++    return a.x % hhSub == 0 && a.y % hhSub == 0;
++}
++
++static void hhAdvance(HhActor &a)
++{
++    if (a.dir < 0)
++        return;
++    a.x += hhDx[a.dir];
++    a.y += hhDy[a.dir];
++    // through the open ends of row 7 to the other side
++    if (a.x <= -hhSub)
++        a.x += hhCols * hhSub;
++    else if (a.x >= hhCols * hhSub)
++        a.x -= hhCols * hhSub;
++}
++
++static void loadHh(void)
++{
++    File file = fileSystem.open(hhFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        file.close();
++        unsigned best;
++        if (sscanf(head.c_str(), "%u", &best) == 1)
++            hh.best = best;
++    }
++}
++
++static void saveHh(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(hhFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", hhFile);
++        return;
++    }
++    char buf[16];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u\n", (unsigned)hh.best);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++static void hhKeepBest(void)
++{
++    if (hh.score > hh.best) {
++        hh.best = hh.score;
++        saveHh();
++    }
++}
++
++// the squares to the den from everywhere a fox running home can go
++static void hhMakeHomeDist(void)
++{
++    memset(hh.homeDist, 255, sizeof(hh.homeDist));
++    std::vector<int> queue = {hhDenR * hhCols + hhDenC};
++    hh.homeDist[hhDenR][hhDenC] = 0;
++    for (size_t i = 0; i < queue.size(); i++) {
++        int c = queue[i] % hhCols, r = queue[i] / hhCols;
++        for (int d = 0; d < 4; d++) {
++            int nc = hhWrap(c + hhDx[d]), nr = r + hhDy[d];
++            if (hhPassable(nc, nr, true) && hh.homeDist[nr][nc] == 255) {
++                hh.homeDist[nr][nc] = hh.homeDist[r][c] + 1;
++                queue.push_back(nr * hhCols + nc);
++            }
++        }
++    }
++}
++
++static void hhFillFood(void)
++{
++    hh.foodLeft = 0;
++    for (int r = 0; r < hhRows; r++)
++        for (int c = 0; c < hhCols; c++) {
++            char ch = hhMaze[r][c];
++            hh.food[r][c] = ch == '.' ? 1 : ch == 'o' ? 2 : 0;
++            hh.foodLeft += hh.food[r][c] != 0;
++        }
++}
++
++// everyone back to the start: the hedgehog below the den, one fox at its gate, three inside
++static void hhResetActors(void)
++{
++    for (int r = 0; r < hhRows; r++)
++        for (int c = 0; c < hhCols; c++)
++            if (hhMaze[r][c] == 'H')
++                hh.me = {(int16_t)(c * hhSub), (int16_t)(r * hhSub), -1, 2, 0};
++    hh.want = -1;
++    hh.fox[0] = {(int16_t)(hhDenC * hhSub), (int16_t)(hhExitR * hhSub), 2, 2, 0};
++    hh.mode[0] = hhHunt;
++    for (int i = 1; i < hhFoxes; i++) {
++        hh.fox[i] = {(int16_t)((hhDenC + i - 2) * hhSub), (int16_t)(hhDenR * hhSub), (int8_t)(i == 1 ? 0 : 2), 3, 0};
++        hh.mode[i] = hhDen;
++    }
++    hh.playMs = 0;
++    hh.pricklyMs = 0;
++    hh.eaten = 0;
++}
++
++static void resetHh(void)
++{
++    hh.score = 0;
++    hh.lives = 3;
++    hh.level = 1;
++    hh.nextLife = 10000;
++    hh.phase = 0;
++    hhFillFood();
++    hhResetActors();
++    if (hh.board)
++        lv_obj_invalidate(hh.board);
++}
++
++static void hhShowStatus(void)
++{
++    if (!hh.panel)
++        return;
++    static const char *phaseNames[] = {"Ready", "", "Paused", "Game over", "Caught!", "Cleared!"};
++    char buf[120];
++    lv_snprintf(buf, sizeof(buf), _("Score %u\nBest %u\nLives %u\nGarden %u\n%s"), (unsigned)hh.score, (unsigned)hh.best,
++                (unsigned)hh.lives, (unsigned)hh.level, _(phaseNames[hh.phase]));
++    lv_label_set_text(hh.status, buf);
++    lv_label_set_text(lv_obj_get_child(hh.startButton, 0), hh.phase == 1 ? _("Pause") : hh.phase == 3 ? _("Again") : _("Start"));
++}
++
++static void hhStartPause(void)
++{
++    if (hh.phase == 3)
++        resetHh();
++    if (hh.phase == 4 || hh.phase == 5)
++        return; // a short pause that ends by itself
++    hh.phase = hh.phase == 1 ? 2 : 1;
++    hhShowStatus();
++}
++
++static void hhAddScore(uint32_t points)
++{
++    hh.score += points;
++    if (hh.score >= hh.nextLife) {
++        hh.nextLife += 10000;
++        if (hh.lives < 5)
++            hh.lives++;
++    }
++}
++
++// the rectangle an actor covers on the screen, also its copy on the other side while it goes through row 7's ends
++static void hhInvalidate(const HhActor &a)
++{
++    lv_area_t area;
++    lv_obj_get_coords(hh.board, &area);
++    int32_t c = hh.cell, m = c * 3 / 4 + 2;
++    for (int copy = -1; copy <= 1; copy++) {
++        int x = a.x + copy * hhCols * hhSub;
++        if (copy && (x <= -hhSub || x >= hhCols * hhSub))
++            continue; // that copy is off the board
++        int32_t cx = area.x1 + x * c / hhSub + c / 2, cy = area.y1 + a.y * c / hhSub + c / 2;
++        lv_area_t r = {cx - m, cy - m, cx + m, cy + m};
++        lv_obj_invalidate_area(hh.board, &r);
++    }
++}
++
++static int hhFoxSpeed(int i)
++{
++    int c = hhWrap(hhSquare(hh.fox[i].x)), r = hhSquare(hh.fox[i].y);
++    switch (hh.mode[i]) {
++    case hhFlee:
++        return 50;
++    case hhHome:
++        return 200;
++    case hhDen:
++        return 40;
++    case hhLeave:
++        return 50;
++    default:
++        if (r == hhDenR && (c < 4 || c > hhCols - 5))
++            return 45; // slower in the passage to the other side
++        return std::min(100, 70 + 5 * (int)hh.level);
++    }
++}
++
++// where a hunting fox heads for: its corner now and then, else each in its own way after the hedgehog
++static void hhTarget(int i, int &tc, int &tr)
++{
++    uint32_t t = hh.playMs;
++    bool roam = t < 6000 || (t >= 26000 && t < 31000) || (t >= 51000 && t < 55000);
++    int pc = hhSquare(hh.me.x), pr = hhSquare(hh.me.y), f = hh.me.face;
++    if (roam) {
++        tc = hhCorner[i][0];
++        tr = hhCorner[i][1];
++        return;
++    }
++    switch (i) {
++    case 0: // straight at it
++        tc = pc, tr = pr;
++        break;
++    case 1: // ahead of it
++        tc = pc + 3 * hhDx[f], tr = pr + 3 * hhDy[f];
++        break;
++    case 2: // behind it, to cut off the way back
++        tc = pc - 3 * hhDx[f], tr = pr - 3 * hhDy[f];
++        break;
++    default: // somewhere near it
++        tc = pc + (int)lv_rand(0, 8) - 4, tr = pr + (int)lv_rand(0, 8) - 4;
++        break;
++    }
++}
++
++// a fox at the middle of a square picks its way
++static void hhFoxTurn(int i)
++{
++    HhActor &a = hh.fox[i];
++    int c = hhWrap(hhSquare(a.x)), r = hhSquare(a.y);
++    uint8_t &mode = hh.mode[i];
++    if (mode == hhHome && c == hhDenC && r == hhDenR)
++        mode = hhLeave; // back in the den: out again at once
++    if (mode == hhLeave && c == hhDenC && r == hhExitR) {
++        mode = hhHunt;
++        a.dir = lv_rand(0, 1) ? 0 : 2;
++        return;
++    }
++    bool inner = mode == hhHome || mode == hhLeave || mode == hhDen;
++    auto open = [&](int d) { return hhPassable(c + hhDx[d], r + hhDy[d], inner); };
++    switch (mode) {
++    case hhDen: // to and fro inside
++        if (a.dir < 0 || a.dir % 2 || !open(a.dir) || hhAt(c + hhDx[a.dir], r) == '-')
++            a.dir = a.dir == 0 ? 2 : 0;
++        if (!hhIsDen(c + hhDx[a.dir], r))
++            a.dir = (a.dir + 2) % 4;
++        return;
++    case hhLeave: // along the den to its middle, then up through the gate
++        a.dir = c < hhDenC ? 0 : c > hhDenC ? 2 : 3;
++        return;
++    case hhHome: { // the shortest way to the den
++        int bestD = -1, bestDist = 256;
++        for (int d = 0; d < 4; d++)
++            if (open(d)) {
++                int dist = hh.homeDist[r + hhDy[d]][hhWrap(c + hhDx[d])];
++                if (dist < bestDist)
++                    bestDist = dist, bestD = d;
++            }
++        a.dir = bestD;
++        return;
++    }
++    default:
++        break;
++    }
++    // hunting or fleeing: never straight back, unless there's no other way
++    static const int order[4] = {3, 2, 1, 0};
++    int ways[4], n = 0;
++    for (int d : order)
++        if (d != (a.dir + 2) % 4 && open(d))
++            ways[n++] = d;
++    if (!n) {
++        a.dir = (a.dir + 2) % 4;
++        return;
++    }
++    if (mode == hhFlee) {
++        a.dir = ways[lv_rand(0, n - 1)];
++        return;
++    }
++    int tc, tr;
++    hhTarget(i, tc, tr);
++    int bestD = ways[0];
++    long bestDist = LONG_MAX;
++    for (int k = 0; k < n; k++) {
++        int d = ways[k];
++        long dx = c + hhDx[d] - tc, dy = r + hhDy[d] - tr, dist = dx * dx + dy * dy;
++        if (dist < bestDist)
++            bestDist = dist, bestD = d;
++    }
++    a.dir = bestD;
++}
++
++static void hhEat(void)
++{
++    int c = hhWrap(hhSquare(hh.me.x)), r = hhSquare(hh.me.y);
++    uint8_t &f = hh.food[r][c];
++    if (!f)
++        return;
++    if (f == 2) {
++        hhAddScore(50);
++        hh.pricklyMs = std::max(2000, 8000 - 700 * ((int)hh.level - 1));
++        hh.eaten = 0;
++        for (int i = 0; i < hhFoxes; i++)
++            if (hh.mode[i] == hhHunt || hh.mode[i] == hhFlee) {
++                if (hh.mode[i] == hhHunt && hh.fox[i].dir >= 0)
++                    hh.fox[i].dir = (hh.fox[i].dir + 2) % 4; // they turn round
++                hh.mode[i] = hhFlee;
++            }
++    } else {
++        hhAddScore(10);
++    }
++    f = 0;
++    hh.foodLeft--;
++    hhShowStatus();
++}
++
++static void hhStepMe(void)
++{
++    HhActor &a = hh.me;
++    int c = hhWrap(hhSquare(a.x)), r = hhSquare(a.y);
++    if (hhAtMiddle(a)) {
++        hhEat();
++        if (hh.want >= 0 && hhPassable(c + hhDx[hh.want], r + hhDy[hh.want], false))
++            a.dir = hh.want;
++        else if (a.dir >= 0 && !hhPassable(c + hhDx[a.dir], r + hhDy[a.dir], false))
++            a.dir = -1;
++    } else if (hh.want >= 0 && a.dir >= 0 && hh.want == (a.dir + 2) % 4) {
++        a.dir = hh.want; // turning round works at once
++    }
++    if (a.dir >= 0)
++        a.face = a.dir;
++    hhAdvance(a);
++}
++
++// whether the hedgehog and a fox meet: a fleeing fox runs home, else the hedgehog is caught
++static bool hhMeet(void)
++{
++    for (int i = 0; i < hhFoxes; i++) {
++        if (hh.mode[i] == hhHome || hh.mode[i] == hhDen)
++            continue;
++        int dx = std::abs(hh.me.x - hh.fox[i].x), dy = std::abs(hh.me.y - hh.fox[i].y);
++        dx = std::min(dx, hhCols * hhSub - dx);
++        if (dx + dy >= hhSub * 3 / 4)
++            continue;
++        if (hh.mode[i] == hhFlee) {
++            hh.mode[i] = hhHome;
++            hhAddScore(200u << std::min<int>(hh.eaten, 3));
++            hh.eaten++;
++            hhShowStatus();
++            continue;
++        }
++        hh.lives--;
++        hh.phase = 4;
++        hh.phaseMs = 0;
++        hhShowStatus();
++        return true;
++    }
++    return false;
++}
++
++static void hhTick(lv_timer_t *timer)
++{
++    if (hh.phase == 4 || hh.phase == 5) {
++        hh.phaseMs += hhTickMs;
++        if (hh.phaseMs < (hh.phase == 4 ? 1500u : 2000u))
++            return;
++        if (hh.phase == 4 && !hh.lives) {
++            hh.phase = 3;
++            hhKeepBest();
++        } else {
++            if (hh.phase == 5) {
++                hh.level++;
++                hhFillFood();
++            }
++            hhResetActors();
++            hh.phase = 1;
++        }
++        lv_obj_invalidate(hh.board);
++        hhShowStatus();
++        return;
++    }
++    if (hh.phase != 1)
++        return;
++    hh.playMs += hhTickMs;
++    if (hh.pricklyMs) {
++        hh.pricklyMs = hh.pricklyMs > hhTickMs ? hh.pricklyMs - hhTickMs : 0;
++        if (!hh.pricklyMs)
++            for (int i = 0; i < hhFoxes; i++)
++                if (hh.mode[i] == hhFlee)
++                    hh.mode[i] = hhHunt;
++        hhInvalidate(hh.me); // its look changes
++    }
++    // the foxes in the den come out one by one, sooner in later gardens
++    static const uint32_t release[hhFoxes] = {0, 1500, 5000, 9000};
++    for (int i = 1; i < hhFoxes; i++)
++        if (hh.mode[i] == hhDen && hh.playMs >= release[i] * 10 / (9 + hh.level))
++            hh.mode[i] = hhLeave;
++
++    hhInvalidate(hh.me);
++    for (int i = 0; i < hhFoxes; i++)
++        hhInvalidate(hh.fox[i]);
++    hh.me.acc += 100;
++    while (hh.me.acc >= 100) {
++        hh.me.acc -= 100;
++        hhStepMe();
++        if (hhMeet())
++            return;
++    }
++    if (!hh.foodLeft) {
++        hh.phase = 5;
++        hh.phaseMs = 0;
++        hhInvalidate(hh.me);
++        hhShowStatus();
++        return;
++    }
++    for (int i = 0; i < hhFoxes; i++) {
++        HhActor &a = hh.fox[i];
++        a.acc += hhFoxSpeed(i);
++        while (a.acc >= 100) {
++            a.acc -= 100;
++            if (hhAtMiddle(a))
++                hhFoxTurn(i);
++            hhAdvance(a);
++            if (hhMeet())
++                return;
++        }
++    }
++    hhInvalidate(hh.me);
++    for (int i = 0; i < hhFoxes; i++)
++        hhInvalidate(hh.fox[i]);
++}
++
++static void closeHh(void)
++{
++    if (hh.phase == 1)
++        hh.phase = 2;
++    hhKeepBest();
++    lv_timer_pause(hh.timer);
++    lv_obj_set_hidden(hh.panel, true);
++    lv_group_focus_obj(hhTile);
++}
++
++static void hhDot(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, int32_t cx, int32_t cy, int32_t r, uint32_t color)
++{
++    rect->bg_color = lv_color_hex(color);
++    rect->radius = LV_RADIUS_CIRCLE;
++    lv_area_t a = {cx - r, cy - r, cx + r, cy + r};
++    lv_draw_rect(layer, rect, &a);
++}
++
++static void hhTriangle(lv_layer_t *layer, uint32_t color, float x1, float y1, float x2, float y2, float x3, float y3)
++{
++    lv_draw_triangle_dsc_t tri;
++    lv_draw_triangle_dsc_init(&tri);
++    tri.color = lv_color_hex(color);
++    tri.p[0] = {(lv_value_precise_t)x1, (lv_value_precise_t)y1};
++    tri.p[1] = {(lv_value_precise_t)x2, (lv_value_precise_t)y2};
++    tri.p[2] = {(lv_value_precise_t)x3, (lv_value_precise_t)y3};
++    lv_draw_triangle(layer, &tri);
++}
++
++// a fox: a head with two pointed ears and a pale muzzle; pale grey while it flees (white blinks near the end),
++// only its eyes while it runs home
++static void hhDrawFox(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, int i, int32_t cx, int32_t cy)
++{
++    float s = hh.cell;
++    int dir = hh.fox[i].dir < 0 ? 1 : hh.fox[i].dir;
++    int32_t lookX = hhDx[dir] * s / 10, lookY = hhDy[dir] * s / 10, er = std::max(1, (int)(s / 9));
++    if (hh.mode[i] == hhHome) {
++        for (int side = -1; side <= 1; side += 2) {
++            hhDot(layer, rect, cx + side * s * 0.18f, cy, er + 1, 0xfff4f4f4);
++            hhDot(layer, rect, cx + side * s * 0.18f + lookX, cy + lookY, er, 0xff202020);
++        }
++        return;
++    }
++    uint32_t color = hhFoxColors[i];
++    if (hh.mode[i] == hhFlee)
++        color = hh.pricklyMs < 2000 && hh.pricklyMs / 200 % 2 ? 0xffe8ebef : 0xff8d96a3;
++    hhTriangle(layer, color, cx - s * 0.44f, cy, cx - s * 0.08f, cy - s * 0.12f, cx - s * 0.38f, cy - s * 0.5f);
++    hhTriangle(layer, color, cx + s * 0.44f, cy, cx + s * 0.08f, cy - s * 0.12f, cx + s * 0.38f, cy - s * 0.5f);
++    rect->bg_color = lv_color_hex(color);
++    rect->radius = s / 3;
++    lv_area_t head = {(int32_t)(cx - s * 0.42f), (int32_t)(cy - s * 0.26f), (int32_t)(cx + s * 0.42f), (int32_t)(cy + s * 0.3f)};
++    lv_draw_rect(layer, rect, &head);
++    hhTriangle(layer, 0xfff2e6d6, cx - s * 0.24f, cy + s * 0.04f, cx + s * 0.24f, cy + s * 0.04f, cx, cy + s * 0.46f);
++    hhDot(layer, rect, cx, cy + s * 0.42f, er, 0xff1a1a1a);
++    for (int side = -1; side <= 1; side += 2)
++        hhDot(layer, rect, cx + side * s * 0.17f + lookX / 2, cy - s * 0.04f + lookY / 2, er, 0xff1a1a1a);
++}
++
++// the hedgehog: a dark spiny back, a brown body, a pale snout with a black nose; prickly, its spines stand out
++static void hhDrawMe(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, int32_t cx, int32_t cy)
++{
++    float s = hh.cell;
++    int f = hh.me.face;
++    float fx = hhDx[f], fy = hhDy[f];
++    bool prickly = hh.pricklyMs && (hh.pricklyMs >= 2000 || hh.pricklyMs / 200 % 2 == 0);
++    if (prickly) {
++        for (int k = 0; k < 8; k++) { // spines all round
++            float a = k * 3.14159f / 4, ca = cosf(a), sa = sinf(a);
++            hhTriangle(layer, 0xfff0e2c0, cx + ca * s * 0.56f, cy + sa * s * 0.56f, cx - sa * s * 0.16f, cy + ca * s * 0.16f,
++                       cx + sa * s * 0.16f, cy - ca * s * 0.16f);
++        }
++    }
++    hhDot(layer, rect, cx - fx * s * 0.06f, cy - fy * s * 0.06f, s * 0.44f, prickly ? 0xff2a1a10 : 0xff4a3222);
++    hhDot(layer, rect, cx + fx * s * 0.06f, cy + fy * s * 0.06f, s * 0.32f, 0xff9a6a40);
++    hhDot(layer, rect, cx + fx * s * 0.28f, cy + fy * s * 0.28f, s * 0.17f, 0xffe2caa2);
++    hhDot(layer, rect, cx + fx * s * 0.43f, cy + fy * s * 0.43f, std::max(1, (int)(s / 10)), 0xff101010);
++    float ex = cx + fx * s * 0.14f + (f % 2 ? s * 0.15f : 0), ey = cy + fy * s * 0.14f - (f % 2 ? 0 : s * 0.15f);
++    hhDot(layer, rect, ex, ey, std::max(1, (int)(s / 11)), 0xff101010);
++}
++
++/**
++ * @brief draws the garden: the hedges, the den's gate, the berries and mushrooms, the foxes and the hedgehog
++ */
++static void hhDrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(hh.board, &area);
++    int32_t s = hh.cell;
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff1b2414);
++    lv_draw_rect(layer, &rect, &area);
++    const lv_area_t *clip = &layer->_clip_area;
++    for (int r = 0; r < hhRows; r++) {
++        int32_t y1 = area.y1 + r * s;
++        if (y1 > clip->y2 || y1 + s <= clip->y1)
++            continue;
++        for (int c = 0; c < hhCols; c++) {
++            int32_t x1 = area.x1 + c * s;
++            if (x1 > clip->x2 || x1 + s <= clip->x1)
++                continue;
++            char ch = hhMaze[r][c];
++            if (ch == '#') {
++                // a hedge square, joined to the hedges next to it, with a small gap to the paths
++                int g = std::max(1, (int)s / 8);
++                lv_area_t a = {x1 + (hhAt(c - 1, r) == '#' ? 0 : g), y1 + (hhAt(c, r - 1) == '#' ? 0 : g),
++                               x1 + s - 1 - (hhAt(c + 1, r) == '#' ? 0 : g), y1 + s - 1 - (hhAt(c, r + 1) == '#' ? 0 : g)};
++                if (c == 0)
++                    a.x1 = x1;
++                if (c == hhCols - 1)
++                    a.x2 = x1 + s - 1;
++                rect.bg_color = lv_color_hex(0xff2f6e35);
++                rect.radius = 0;
++                lv_draw_rect(layer, &rect, &a);
++            } else if (ch == '-') {
++                rect.bg_color = lv_color_hex(0xffb08050);
++                rect.radius = 0;
++                lv_area_t a = {x1, y1 + s / 2 - 1, x1 + s - 1, y1 + s / 2};
++                lv_draw_rect(layer, &rect, &a);
++            } else if (hh.food[r][c] == 1) {
++                hhDot(layer, &rect, x1 + s / 2, y1 + s / 2, std::max(1, (int)s / 7), 0xffd23a4a);
++            } else if (hh.food[r][c] == 2) {
++                // a mushroom: a red cap with white spots on a pale stem
++                rect.bg_color = lv_color_hex(0xffeadfc8);
++                rect.radius = 1;
++                lv_area_t stem = {x1 + s * 2 / 5, y1 + s / 2, x1 + s * 3 / 5, y1 + s * 5 / 6};
++                lv_draw_rect(layer, &rect, &stem);
++                hhDot(layer, &rect, x1 + s / 2, y1 + s / 2, s / 3, 0xffe03a2c);
++                hhDot(layer, &rect, x1 + s * 2 / 5, y1 + s * 2 / 5, std::max(1, (int)s / 12), 0xffffffff);
++                hhDot(layer, &rect, x1 + s * 3 / 5, y1 + s / 2, std::max(1, (int)s / 12), 0xffffffff);
++            }
++        }
++    }
++    // the actors, and their copy on the other side while they go through the ends of row 7
++    auto at = [&](const HhActor &a, auto draw) {
++        for (int copy = -1; copy <= 1; copy++) {
++            int x = a.x + copy * hhCols * hhSub;
++            if (copy && (x <= -hhSub || x >= hhCols * hhSub))
++                continue;
++            draw(area.x1 + x * s / hhSub + s / 2, area.y1 + a.y * s / hhSub + s / 2);
++        }
++    };
++    for (int i = 0; i < hhFoxes; i++)
++        at(hh.fox[i], [&](int32_t cx, int32_t cy) { hhDrawFox(layer, &rect, i, cx, cy); });
++    at(hh.me, [&](int32_t cx, int32_t cy) { hhDrawMe(layer, &rect, cx, cy); });
++}
++
++/**
++ * @brief keys: the arrows (the trackball), W A S D or H J K L steer, Space or Enter (the trackball press) starts
++ *        and pauses (P too), Esc closes; while no game runs the trackball goes to the buttons, on them the arrows
++ *        go along them, Esc goes back
++ */
++static void hhKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    // the letters act on the garden also when one of the buttons has the focus
++    if (obj != hh.board && k && k < 0x80 && strchr("adwsp ", (int)k)) {
++        obj = hh.board;
++        lv_group_focus_obj(hh.board);
++    }
++    if (obj == hh.board) {
++        int dir = k == LV_KEY_RIGHT || k == 'd' ? 0 : k == LV_KEY_DOWN || k == 's' ? 1 : k == LV_KEY_LEFT || k == 'a' ? 2
++                                                  : k == LV_KEY_UP || k == 'w'      ? 3
++                                                                                     : -1;
++        bool arrow = key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN;
++        if (k == ' ' || k == LV_KEY_ENTER || k == 'p')
++            hhStartPause();
++        else if (hh.phase != 1 && hh.phase != 4 && hh.phase != 5 && arrow)
++            lv_group_focus_obj(hh.close); // the trackball goes to the buttons while no game runs
++        else if (dir >= 0) {
++            hh.want = dir;
++            if (hh.phase == 0 || hh.phase == 2)
++                hhStartPause();
++        } else if (k == LV_KEY_ESC)
++            closeHh();
++        else
++            return;
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(hh.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        auto it = std::find(hh.chain.begin(), hh.chain.end(), obj);
++        if (it != hh.chain.end()) {
++            int32_t i = it - hh.chain.begin() + (key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++            if (i >= 0 && i < (int32_t)hh.chain.size())
++                lv_group_focus_obj(hh.chain[i]);
++        }
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *hhButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, hhKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++/**
++ * @brief Hedgehog over the whole home panel: the garden on the left, close, the score and the buttons on the right
++ */
++static void createHedgehog(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = hh.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, sideMin = 62, bh = 28;
++    int32_t s = hh.cell = std::max((int32_t)6, std::min((h - 2 * gap) / hhRows, (w - 3 * gap - sideMin) / hhCols));
++    lv_obj_t *board = hh.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_pos(board, gap, (h - hhRows * s) / 2);
++    lv_obj_set_size(board, hhCols * s, hhRows * s);
++    lv_obj_set_scrollable(board, false);
++    lv_obj_set_clickable(board, true);
++    lv_obj_add_event_cb(board, hhDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            // a touch steers towards it (the longer way across), or starts and pauses while no game runs
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++                return; // Enter comes as a key
++            if (hh.phase != 1) {
++                hhStartPause();
++                return;
++            }
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(hh.board, &a);
++            int32_t mx = a.x1 + hh.me.x * hh.cell / hhSub + hh.cell / 2, my = a.y1 + hh.me.y * hh.cell / hhSub + hh.cell / 2;
++            int32_t dx = pt.x - mx, dy = pt.y - my;
++            hh.want = std::abs(dx) > std::abs(dy) ? (dx > 0 ? 0 : 2) : (dy > 0 ? 1 : 3);
++        },
++        LV_EVENT_PRESSED, NULL);
++    lv_obj_add_event_cb(board, hhKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    // right of the garden: close, the score, start / pause and a new game
++    int32_t x = gap + hhCols * s + gap, sw = w - x - gap;
++    hh.close = hhButton(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closeHh(); });
++    hh.status = lv_label_create(panel);
++    lv_obj_set_width(hh.status, sw);
++    lv_label_set_long_mode(hh.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(hh.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(hh.status, x + 2, gap + bh + 6);
++    hh.startButton = hhButton(panel, "", x, h - gap - 2 * bh - 6, sw, bh, [](lv_event_t *e) {
++        hhStartPause();
++        lv_group_focus_obj(hh.board);
++    });
++    hh.newButton = hhButton(panel, _("New"), x, h - gap - bh, sw, bh, [](lv_event_t *e) {
++        hhKeepBest();
++        resetHh();
++        hhStartPause();
++        lv_group_focus_obj(hh.board);
++    });
++
++    hh.chain = {board, hh.close, hh.startButton, hh.newButton};
++    hhMakeHomeDist();
++    loadHh();
++    resetHh();
++    hh.timer = lv_timer_create(hhTick, hhTickMs, NULL);
++    lv_timer_pause(hh.timer);
++}
++
++static void openHedgehog(void)
++{
++    if (!hh.panel)
++        createHedgehog();
++    lv_obj_set_hidden(hh.panel, false);
++    lv_obj_move_foreground(hh.panel);
++    lv_timer_resume(hh.timer);
++    hhShowStatus();
++    lv_group_focus_obj(hh.board);
++}
++
++// the icon: a hedgehog walking to the right, spines along its back, in a 36 x 36 design
++static bool hhIconShape(float x, float y)
++{
++    float dx = x - 16, dy = y - 21;
++    if (std::hypot(x - 26.5f, y - 19.5f) < 1.3f) // the eye
++        return false;
++    float e = std::sqrt((dx / 12) * (dx / 12) + (dy / 8) * (dy / 8));
++    if (e < 1)
++        return true;
++    if (dy < 0 && dx < 9) { // the spines
++        float a = std::atan2(-dy / 8, dx / 12); // 0 at the front, pi at the back
++        float w = std::fabs(std::fmod(a * 9 / 3.14159f, 1.0f) - 0.5f) * 2;
++        if (e < 1 + 0.5f * (1 - w))
++            return true;
++    }
++    // the snout, pointing right
++    if (x >= 25 && x <= 33.5f && std::fabs(y - (22 + (x - 25) * 0.25f)) < 4.5f - (x - 25) * 0.5f)
++        return true;
++    // the feet
++    if (y >= 27 && y <= 31 && ((x >= 9 && x <= 12) || (x >= 20 && x <= 23)))
++        return true;
++    return false;
++}
++
++static void createHedgehogTile(void)
++{
++    static lv_image_dsc_t icon;
++    hhTile = createAppTile(shapeIcon(icon, hhIconShape), _("Hedgehog"), [](lv_event_t *e) { openHedgehog(); });
++}
++
++#undef hh
++
+ // "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
+ // squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
+ // firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
+@@ -35094,6 +35948,7 @@ void TFTView_320x240::init_screens(void)
+     createTicTacToeButton();
+     createMinesweeperButton();
+     createSnakeButton();
++    createHedgehogTile();
+     createConnect4Button();
+     createSudokuButton();
+     createTrexButton();

@@ -82,3 +82,4 @@ the series as commits named `NNNN-name` in a device-ui git clone and run
 Patches added after the reorganization (new features, one patch each):
 
 - `0052-browser.patch`: the Browser app in the main overview, a text browser in the way of Lynx (comms/WebBrowser.h, WebRender.cpp, WebFetch.cpp)
+- `0053-hedgehog.patch`: Hedgehog in the Games folder after Snake, an original maze chase (a hedgehog eats berries in a garden while four foxes hunt it; a mushroom makes it prickly and the foxes flee); state in PSRAM, made on first open
