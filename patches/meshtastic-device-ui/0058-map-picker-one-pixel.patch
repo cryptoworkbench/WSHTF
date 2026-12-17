@@ -1,0 +1,21 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -43445,6 +43445,18 @@
+  */
+ bool TFTView_320x240::colorPickKey(uint32_t key)
+ {
++    // the T-Deck's keyboard repeats a key while it's held, so one keystroke can come in several times in a row: the
++    // same movement key again within 150 ms of the last time it came is the same keystroke and doesn't move it
++    static uint32_t lastMoveKey = 0, lastMoveTick = 0;
++    const bool moveKey = (key > 0 && key < 128 && strchr("wasdhjklWASDHJKL", (int)key)) || key == LV_KEY_UP ||
++                         key == LV_KEY_DOWN || key == LV_KEY_LEFT || key == LV_KEY_RIGHT;
++    if (moveKey) {
++        const bool sameKeystroke = key == lastMoveKey && lv_tick_elaps(lastMoveTick) < 150;
++        lastMoveKey = key;
++        lastMoveTick = lv_tick_get();
++        if (sameKeystroke)
++            return true;
++    }
+     switch (key) {
+     case 'w':
+     case 'k':
