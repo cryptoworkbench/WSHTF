@@ -1,0 +1,516 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+index 5969d013eddfdebdb52e130482b622ca164744df..76b50dcd1da249fdc70c668010d1a63f9fd4cdb1 100644
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -30773,6 +30773,503 @@ static void createHedgehogTile(void)
+ 
+ #undef hh
+ 
++// "Ping-pong": table tennis seen from above, against the device. Move your bat (left) up and down to hit
++// the ball back; where it meets the bat sets the angle, and each hit makes it a little faster. First to 11,
++// two points ahead, wins. Three levels; the game is kept while the app is closed, wins and losses are saved
++
++static const char *ppFile = "/prefs/uipingpong.dat";
++static const char *ppLevelNames[] = {"Easy", "Normal", "Hard"};
++constexpr uint32_t ppTickMs = 20;
++constexpr float ppStartSpeed = 2.6f, ppMaxSpeed = 6.5f; // the ball, in pixels a tick
++static const float ppDeviceSpeed[3] = {2.0f, 3.0f, 4.4f}; // the device's bat, in pixels a tick
++static const float ppDeviceMiss[3] = {0.55f, 0.32f, 0.12f}; // how far off it aims, in bat halves
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct PingPongState {
++    float bx, by, vx, vy;      // the ball, on the table
++    float speed;
++    float me, meTarget, dev;   // the bats' middles (y)
++    float devAim;              // the device's error for this rally
++    uint8_t score[2];          // you, the device
++    uint8_t level;
++    uint8_t phase;             // 0 ready, 1 playing, 2 paused, 3 over, 4 a point: the next serve soon
++    uint8_t server;            // who the next ball goes to: 0 you, 1 the device
++    bool serveWaiting;         // paused while a serve was due
++    uint32_t phaseMs;
++    uint32_t wins, losses;
++    lv_timer_t *timer;         // paused while the game is closed
++    lv_obj_t *panel, *table, *status, *close, *levelButton, *startButton;
++    std::vector<lv_obj_t *> chain; // the focus order
++    int32_t tw, th, batH, batW, ballR, meX, devX;
++};
++static lv_obj_t *ppTile; // the app tile
++static PingPongState *ppStatePtr;
++#define pp (psramState(ppStatePtr))
++
++static void loadPp(void)
++{
++    pp.level = 1;
++    File file = fileSystem.open(ppFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        file.close();
++        unsigned level, wins, losses;
++        if (sscanf(head.c_str(), "%u %u %u", &level, &wins, &losses) == 3) {
++            pp.level = std::min(level, 2u);
++            pp.wins = wins;
++            pp.losses = losses;
++        }
++    }
++}
++
++static void savePp(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(ppFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", ppFile);
++        return;
++    }
++    char buf[40];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u %u %u\n", (unsigned)pp.level, (unsigned)pp.wins, (unsigned)pp.losses);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++static float ppClampBat(float y)
++{
++    return std::max((float)pp.batH / 2, std::min((float)(pp.th - pp.batH / 2), y));
++}
++
++// the ball in the middle, still; it goes to pp.server when the rally starts
++static void ppPlaceBall(void)
++{
++    pp.bx = pp.tw / 2.0f;
++    pp.by = pp.th / 2.0f;
++    pp.vx = pp.vy = 0;
++    pp.speed = ppStartSpeed;
++}
++
++static void ppServe(void)
++{
++    float angle = (lv_rand(0, 60) - 30) * 3.14159f / 180;
++    pp.vx = (pp.server == 0 ? -1 : 1) * pp.speed * cosf(angle);
++    pp.vy = pp.speed * sinf(angle);
++    pp.devAim = (lv_rand(0, 200) - 100) / 100.0f * ppDeviceMiss[pp.level];
++}
++
++static void resetPp(void)
++{
++    pp.score[0] = pp.score[1] = 0;
++    pp.phase = 0;
++    pp.server = lv_rand(0, 1);
++    pp.me = pp.meTarget = pp.dev = pp.th / 2.0f;
++    ppPlaceBall();
++    if (pp.table)
++        lv_obj_invalidate(pp.table);
++}
++
++static void ppShowStatus(void)
++{
++    if (!pp.panel)
++        return;
++    const char *phase = pp.phase == 0   ? _("Ready")
++                        : pp.phase == 2 ? _("Paused")
++                        : pp.phase == 3 ? (pp.score[0] > pp.score[1] ? _("You win!") : _("Device wins"))
++                                        : "";
++    char buf[120];
++    lv_snprintf(buf, sizeof(buf), _("You %u\nDevice %u\n%s\nWon %u\nLost %u"), (unsigned)pp.score[0], (unsigned)pp.score[1], phase,
++                (unsigned)pp.wins, (unsigned)pp.losses);
++    lv_label_set_text(pp.status, buf);
++    lv_label_set_text(lv_obj_get_child(pp.levelButton, 0), _(ppLevelNames[pp.level]));
++    lv_label_set_text(lv_obj_get_child(pp.startButton, 0), pp.phase == 1 || pp.phase == 4 ? _("Pause") : pp.phase == 3 ? _("Again") : _("Start"));
++}
++
++static void ppStartPause(void)
++{
++    if (pp.phase == 3)
++        resetPp();
++    if (pp.phase == 0) {
++        pp.phase = 1;
++        ppServe();
++    } else if (pp.phase == 1 || pp.phase == 4) {
++        pp.serveWaiting = pp.phase == 4;
++        pp.phase = 2;
++    } else if (pp.phase == 2) {
++        pp.phase = pp.serveWaiting ? 4 : 1;
++    }
++    ppShowStatus();
++}
++
++// the ball's place and the two bats, to be drawn again
++static void ppInvalidate(void)
++{
++    lv_area_t a;
++    lv_obj_get_coords(pp.table, &a);
++    int32_t r = pp.ballR + 2;
++    lv_area_t ball = {a.x1 + (int32_t)pp.bx - r, a.y1 + (int32_t)pp.by - r, a.x1 + (int32_t)pp.bx + r, a.y1 + (int32_t)pp.by + r};
++    lv_obj_invalidate_area(pp.table, &ball);
++    lv_area_t bats[2] = {{a.x1 + pp.meX - 1, a.y1, a.x1 + pp.meX + pp.batW, a.y2},
++                         {a.x1 + pp.devX - 1, a.y1, a.x1 + pp.devX + pp.batW, a.y2}};
++    for (auto &b : bats)
++        lv_obj_invalidate_area(pp.table, &b);
++}
++
++// where the ball will cross the device's bat, after its bounces off the sides
++static float ppPredict(void)
++{
++    if (pp.vx <= 0)
++        return pp.th / 2.0f;
++    float t = (pp.devX - pp.ballR - pp.bx) / pp.vx;
++    float lo = pp.ballR, span = pp.th - 2 * pp.ballR, y = pp.by + pp.vy * t - lo;
++    float period = 2 * span;
++    y = fmodf(y, period);
++    if (y < 0)
++        y += period;
++    if (y > span)
++        y = period - y;
++    return y + lo;
++}
++
++static void ppPoint(int who)
++{
++    pp.score[who]++;
++    pp.server = 1 - who; // the next ball goes to who lost the point
++    bool over = std::max(pp.score[0], pp.score[1]) >= 11 && std::abs(pp.score[0] - pp.score[1]) >= 2;
++    if (over) {
++        pp.phase = 3;
++        if (pp.score[0] > pp.score[1])
++            pp.wins++;
++        else
++            pp.losses++;
++        savePp();
++    } else {
++        pp.phase = 4;
++        pp.phaseMs = 0;
++    }
++    ppPlaceBall();
++    lv_obj_invalidate(pp.table);
++    ppShowStatus();
++}
++
++// the ball meets a bat: back the other way, the angle from where it met the bat, a little faster
++static void ppHit(float batY, int dirX)
++{
++    float off = std::max(-1.0f, std::min(1.0f, (pp.by - batY) / (pp.batH / 2.0f + pp.ballR)));
++    float angle = off * 55 * 3.14159f / 180;
++    pp.speed = std::min(ppMaxSpeed, pp.speed * 1.06f);
++    pp.vx = dirX * pp.speed * cosf(angle);
++    pp.vy = pp.speed * sinf(angle);
++    if (dirX > 0) // the device aims again for the next ball
++        pp.devAim = (lv_rand(0, 200) - 100) / 100.0f * ppDeviceMiss[pp.level];
++}
++
++static void ppTick(lv_timer_t *timer)
++{
++    if (pp.phase != 1 && pp.phase != 4)
++        return;
++    ppInvalidate();
++    // your bat follows where you sent it
++    float d = pp.meTarget - pp.me;
++    pp.me += std::max(-7.0f, std::min(7.0f, d));
++    // the device's bat: to where the ball will come, a bit off, while it comes; back to the middle otherwise
++    float goal = pp.th / 2.0f;
++    if (pp.phase == 1 && pp.vx > 0 && pp.bx > pp.tw * (pp.level == 2 ? 0.2f : pp.level == 1 ? 0.4f : 0.5f))
++        goal = (pp.level == 0 ? pp.by : ppPredict()) + pp.devAim * pp.batH / 2;
++    float dd = goal - pp.dev, ds = ppDeviceSpeed[pp.level];
++    pp.dev = ppClampBat(pp.dev + std::max(-ds, std::min(ds, dd)));
++
++    if (pp.phase == 4) {
++        pp.phaseMs += ppTickMs;
++        if (pp.phaseMs >= 900) {
++            pp.phase = 1;
++            ppServe();
++            ppShowStatus();
++        }
++        ppInvalidate();
++        return;
++    }
++    float px = pp.bx, r = pp.ballR;
++    pp.bx += pp.vx;
++    pp.by += pp.vy;
++    if (pp.by < r) {
++        pp.by = 2 * r - pp.by;
++        pp.vy = -pp.vy;
++    } else if (pp.by > pp.th - r) {
++        pp.by = 2 * (pp.th - r) - pp.by;
++        pp.vy = -pp.vy;
++    }
++    float meFace = pp.meX + pp.batW, devFace = pp.devX;
++    if (pp.vx < 0 && px - r >= meFace - 1 && pp.bx - r < meFace && std::fabs(pp.by - pp.me) <= pp.batH / 2.0f + r) {
++        pp.bx = meFace + r;
++        ppHit(pp.me, 1);
++    } else if (pp.vx > 0 && px + r <= devFace + 1 && pp.bx + r > devFace && std::fabs(pp.by - pp.dev) <= pp.batH / 2.0f + r) {
++        pp.bx = devFace - r;
++        ppHit(pp.dev, -1);
++    } else if (pp.bx < -r) {
++        ppPoint(1);
++        return;
++    } else if (pp.bx > pp.tw + r) {
++        ppPoint(0);
++        return;
++    }
++    ppInvalidate();
++}
++
++static void ppMoveBat(float dy)
++{
++    pp.meTarget = ppClampBat(pp.meTarget + dy);
++}
++
++static void closePp(void)
++{
++    if (pp.phase == 1 || pp.phase == 4)
++        ppStartPause();
++    lv_timer_pause(pp.timer);
++    lv_obj_set_hidden(pp.panel, true);
++    lv_group_focus_obj(ppTile);
++}
++
++/**
++ * @brief draws the table (blue, white edges, the middle line and the net), the bats and the ball
++ */
++static void ppDrawTable(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(pp.table, &a);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff1d5a8c);
++    rect.radius = 3;
++    lv_draw_rect(layer, &rect, &a);
++    // the white lines: the edges, the middle line along the table, the net across it
++    rect.radius = 0;
++    rect.bg_color = lv_color_hex(0xffe8eef4);
++    int32_t m = 3;
++    lv_area_t lines[] = {{a.x1 + m, a.y1 + m, a.x2 - m, a.y1 + m + 1},
++                         {a.x1 + m, a.y2 - m - 1, a.x2 - m, a.y2 - m},
++                         {a.x1 + m, a.y1 + m, a.x1 + m + 1, a.y2 - m},
++                         {a.x2 - m - 1, a.y1 + m, a.x2 - m, a.y2 - m},
++                         {a.x1 + m, (a.y1 + a.y2) / 2, a.x2 - m, (a.y1 + a.y2) / 2}};
++    for (auto &l : lines)
++        lv_draw_rect(layer, &rect, &l);
++    int32_t nx = (a.x1 + a.x2) / 2;
++    rect.bg_color = lv_color_hex(0xffcfd6de);
++    for (int32_t y = a.y1 + 1; y < a.y2; y += 8) {
++        lv_area_t net = {nx - 1, y, nx + 1, std::min(y + 4, a.y2 - 1)};
++        lv_draw_rect(layer, &rect, &net);
++    }
++    // the bats: yours red, the device's black
++    rect.radius = 2;
++    struct {
++        int32_t x;
++        float y;
++        uint32_t color;
++    } bats[2] = {{pp.meX, pp.me, 0xffd8443a}, {pp.devX, pp.dev, 0xff22262b}};
++    for (auto &b : bats) {
++        rect.bg_color = lv_color_hex(b.color);
++        lv_area_t r = {a.x1 + b.x, a.y1 + (int32_t)(b.y - pp.batH / 2.0f), a.x1 + b.x + pp.batW - 1, a.y1 + (int32_t)(b.y + pp.batH / 2.0f)};
++        lv_draw_rect(layer, &rect, &r);
++    }
++    // the ball, with a darker rim
++    rect.radius = LV_RADIUS_CIRCLE;
++    rect.bg_color = lv_color_hex(0xfff7f3e6);
++    rect.border_color = lv_color_hex(0xffb8a888);
++    rect.border_width = 1;
++    int32_t cx = a.x1 + (int32_t)pp.bx, cy = a.y1 + (int32_t)pp.by, r = pp.ballR;
++    lv_area_t ball = {cx - r, cy - r, cx + r, cy + r};
++    lv_draw_rect(layer, &rect, &ball);
++}
++
++/**
++ * @brief keys: up and down (the trackball, W S, K J) move your bat, Space or Enter (the trackball press)
++ *        starts and pauses (P too), Esc closes; while no game runs the trackball goes to the buttons, on
++ *        them the arrows go along them, Esc goes back
++ */
++static void ppKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    // the letters act on the table also when one of the buttons has the focus
++    if (obj != pp.table && k && k < 0x80 && strchr("wsp ", (int)k)) {
++        obj = pp.table;
++        lv_group_focus_obj(pp.table);
++    }
++    if (obj == pp.table) {
++        bool running = pp.phase == 1 || pp.phase == 4;
++        bool arrow = key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN;
++        if (k == ' ' || k == LV_KEY_ENTER || k == 'p')
++            ppStartPause();
++        else if (k == 'w' || (running && k == LV_KEY_UP))
++            ppMoveBat(-pp.batH * 0.45f);
++        else if (k == 's' || (running && k == LV_KEY_DOWN))
++            ppMoveBat(pp.batH * 0.45f);
++        else if (!running && arrow)
++            lv_group_focus_obj(pp.close); // the trackball goes to the buttons while no game runs
++        else if (running && arrow)
++            ; // left and right do nothing in a rally
++        else if (k == LV_KEY_ESC)
++            closePp();
++        else
++            return;
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(pp.table);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        auto it = std::find(pp.chain.begin(), pp.chain.end(), obj);
++        if (it != pp.chain.end()) {
++            int32_t i = it - pp.chain.begin() + (key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++            if (i >= 0 && i < (int32_t)pp.chain.size())
++                lv_group_focus_obj(pp.chain[i]);
++        }
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *ppButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, ppKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++/**
++ * @brief Ping-pong over the whole home panel: the table on the left, close, the score and the buttons on the right
++ */
++static void createPingPong(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = pp.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, side = 66, bh = 28;
++    pp.tw = w - 3 * gap - side;
++    pp.th = h - 2 * gap;
++    pp.batH = std::max((int32_t)16, pp.th / 5);
++    pp.batW = 5;
++    pp.ballR = 3;
++    pp.meX = 6;
++    pp.devX = pp.tw - 6 - pp.batW;
++    lv_obj_t *table = pp.table = lv_obj_create(panel);
++    lv_obj_remove_style_all(table);
++    lv_obj_set_pos(table, gap, gap);
++    lv_obj_set_size(table, pp.tw, pp.th);
++    lv_obj_set_scrollable(table, false);
++    lv_obj_set_clickable(table, true);
++    lv_obj_add_event_cb(table, ppDrawTable, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        table,
++        [](lv_event_t *e) {
++            // a touch or a drag puts your bat there; a tap while no game runs starts or goes on
++            lv_event_code_t code = lv_event_get_code(e);
++            if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING)
++                return;
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++                return; // Enter comes as a key
++            if (code == LV_EVENT_PRESSED && (pp.phase == 0 || pp.phase == 2 || pp.phase == 3)) {
++                ppStartPause();
++                return;
++            }
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(pp.table, &a);
++            pp.meTarget = ppClampBat(pt.y - a.y1);
++        },
++        LV_EVENT_ALL, NULL);
++    lv_obj_add_event_cb(table, ppKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(table, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_group_add_obj(lv_group_get_default(), table);
++
++    // right of the table: close, the score, the level and start / pause
++    int32_t x = gap + pp.tw + gap, sw = w - x - gap;
++    pp.close = ppButton(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closePp(); });
++    pp.status = lv_label_create(panel);
++    lv_obj_set_width(pp.status, sw);
++    lv_label_set_long_mode(pp.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(pp.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(pp.status, x + 2, gap + bh + 6);
++    // another level starts a new game
++    pp.levelButton = ppButton(panel, "", x, h - gap - 2 * bh - 6, sw, bh, [](lv_event_t *e) {
++        pp.level = (pp.level + 1) % 3;
++        savePp();
++        resetPp();
++        ppShowStatus();
++    });
++    lv_obj_set_style_text_font(pp.levelButton, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    pp.startButton = ppButton(panel, "", x, h - gap - bh, sw, bh, [](lv_event_t *e) {
++        ppStartPause();
++        lv_group_focus_obj(pp.table);
++    });
++
++    pp.chain = {table, pp.close, pp.levelButton, pp.startButton};
++    loadPp();
++    resetPp();
++    pp.timer = lv_timer_create(ppTick, ppTickMs, NULL);
++    lv_timer_pause(pp.timer);
++}
++
++static void openPingPong(void)
++{
++    if (!pp.panel)
++        createPingPong();
++    lv_obj_set_hidden(pp.panel, false);
++    lv_obj_move_foreground(pp.panel);
++    lv_timer_resume(pp.timer);
++    ppShowStatus();
++    lv_group_focus_obj(pp.table);
++}
++
++// the icon: a round bat on its handle and a ball, in a 36 x 36 design
++static bool ppIconShape(float x, float y)
++{
++    if (std::hypot(x - 27.5f, y - 9) < 4) // the ball
++        return true;
++    if (std::hypot(x - 14, y - 15) < 10) // the bat's head
++        return true;
++    // the handle, slanting down to the right
++    float x1 = 20, y1 = 22, x2 = 28, y2 = 31, dx = x2 - x1, dy = y2 - y1;
++    float t = std::max(0.0f, std::min(1.0f, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)));
++    return std::hypot(x - x1 - t * dx, y - y1 - t * dy) < 2.6f;
++}
++
++static void createPingPongTile(void)
++{
++    static lv_image_dsc_t icon;
++    ppTile = createAppTile(shapeIcon(icon, ppIconShape), _("Ping-pong"), [](lv_event_t *e) { openPingPong(); });
++}
++
++#undef pp
++
+ // "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
+ // squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
+ // firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
+@@ -35949,6 +36446,7 @@ void TFTView_320x240::init_screens(void)
+     createMinesweeperButton();
+     createSnakeButton();
+     createHedgehogTile();
++    createPingPongTile();
+     createConnect4Button();
+     createSudokuButton();
+     createTrexButton();
