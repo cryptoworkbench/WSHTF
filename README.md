@@ -1,4 +1,4 @@
-# WSHTF – Christly Meshtastic
+# WSHTF
 
 A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build), made for when the shit hits the fan. The mesh networking, radio and protocol code is unchanged from upstream, so the device works in a normal Meshtastic mesh and with the regular Meshtastic apps; the changes are in the on-device user interface and the few firmware hooks it needs.
 
@@ -14,10 +14,10 @@ The apps are **Loved ones**, **Calculator**, **Currency**, **Units**, **Timer**,
 
 The six buttons stacked vertically along the side of the screen (Home, Nodes, Group Channels, Messages, Map and Settings) are on the left in upstream Meshtastic. In this fork they can be on either side, and they're on the **right** by default: that's more ergonomic for right-handed people, whose right hand then reaches the buttons without crossing the screen, and most people are right-handed. _Settings → Control Row_ switches between right and left on the fly, so left-handed users can move them back; the choice is stored in `/prefs/uilayout.dat`.
 
-| | |
-| --- | --- |
+|                                                                   |                                                                              |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | ![Control row on the right](docs/screenshots/home-apps-right.png) | ![Control row on the left, as upstream](docs/screenshots/home-apps-left.png) |
-| **Right** (the default) | **Left** (as upstream) |
+| **Right** (the default)                                           | **Left** (as upstream)                                                       |
 
 ## The phone app and MUI at the same time
 
@@ -30,10 +30,10 @@ In upstream Meshtastic, a phone that connects over Bluetooth puts MUI into progr
 
 Upstream, the device silently takes over the time and the GPS location that the phone app sends. Here they're only an offer, and MUI asks first:
 
-| | |
-| --- | --- |
+|                                                                                                                                |                                                                                                                                                            |
+| ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | ![Pop-up: The time isn't set. Set it from the phone connected over Bluetooth?](docs/screenshots/phone-time-popup-military.png) | ![Pop-up: The phone connected over Bluetooth reports its location. Take it as this device's location?](docs/screenshots/phone-location-popup-military.png) |
-| **Time**, when the clock isn't set | **Location**, when the phone is more than 50 m away from the device's |
+| **Time**, when the clock isn't set                                                                                             | **Location**, when the phone is more than 50 m away from the device's                                                                                      |
 
 - **Time**: when the phone sends its time while the device's clock isn't set at all, a pop-up shows the phone's time and asks whether to set the clock from it. A row below _Date & Time_ in the settings updates the clock (and takes the phone's time zone) on demand, or says "Time is in sync with the phone." when they differ by at most 30 seconds.
 - **Location**: whenever the phone reports a location more than 50 m from the device's own, a pop-up shows the coordinates and asks whether to take them as the device's location (or, with fixed position on, whether to make them the fixed position). A location answered with **No** isn't asked about again while the phone stays there. A row below the time row in the settings takes the phone's location on demand.
@@ -42,30 +42,30 @@ The pop-ups never appear over the lock screen.
 
 ## Satellite maps of whole continents
 
-MUI's map shows tiles from the SD card, stored as one [PMTiles](https://docs.protomaps.com/pmtiles/) archive per map style (`/maps/<style>/<style>.pmtiles`). A satellite map at zoom levels 0–13 (about 15 m per pixel at zoom 13, enough to see roads, fields and buildings) of a large region is millions of tiles, and two limitations made that impractical:
+MUI's map shows tiles from the SD card, stored as one [PMTiles](https://docs.protomaps.com/pmtiles/) archive per map style (`/maps/<style>/<style>.pmtiles`). A satellite map at zoom levels 0-13 (about 15 m per pixel at zoom 13, enough to see roads, fields and buildings) of a large region is millions of tiles, and two limitations made that impractical:
 
 - **No exFAT, so no file over 4 GiB.** FAT32 caps a file at 4 GiB, while a map of a continent is a single archive of tens of GiB. Storing the tiles as loose files instead doesn't help: on a large card each tile of about 10 KB takes up a whole cluster (128 KiB on a 128 GB exFAT card), so over 90% of the space is wasted. The firmware reads the card through ESP-IDF's FatFs, and ESP-IDF builds FatFs with exFAT switched off (`FF_FS_EXFAT 0` is hard-coded in its `ffconf.h`, with no setting for it). The T-Deck build patches that header to compile exFAT in, and the storage layer uses 64-bit file offsets, so one archive of any size can be read straight from an exFAT card.
 - **No JPEG tiles.** The map app only decoded PNG tiles. Satellite imagery is published as JPEG (EOX Sentinel-2 cloudless, for instance), and as PNG it takes about three times the space. The map now recognises JPEG tiles by their signature and decodes them with LVGL's TJpgDec into the same RGB565 or greyscale images as PNG tiles, and accepts PMTiles archives whose tile type is JPEG.
 
 The firmware also reads cards with a **GPT partition table**, not only MBR: FatFs is built with 64-bit sector addresses (`FF_LBA64`), which is what it needs to read a GPT. The first FAT or exFAT partition is used, so the map card can hold other partitions too (for example a bootable Linux system next to the T-Deck's data).
 
-Together this makes a complete satellite map of a large region feasible on one card. Estimates for zoom 0–13 JPEG tiles, from the tile sizes of EOX Sentinel-2 cloudless (about 9 KB per tile at zoom 13, 12–16 KB at the lower levels) over the bounding box of the region, sea included; sea tiles are smaller, so real archives come out somewhat smaller:
+Together this makes a complete satellite map of a large region feasible on one card. Estimates for zoom 0-13 JPEG tiles, from the tile sizes of EOX Sentinel-2 cloudless (about 9 KB per tile at zoom 13, 12-16 KB at the lower levels) over the bounding box of the region, sea included; sea tiles are smaller, so real archives come out somewhat smaller:
 
-| Region (zoom 0–13) | Archive |
-| --- | --- |
-| India | ≈ 7 GB |
-| Contiguous United States | ≈ 14 GB |
-| Europe from Portugal to the Urals | ≈ 33 GB |
-| Europe including Iceland | ≈ 42 GB |
-| Africa | ≈ 40 GB |
-| Asia | ≈ 155 GB |
-| The whole world | ≈ 920 GB at most |
+| Region (zoom 0-13)                | Archive          |
+| --------------------------------- | ---------------- |
+| India                             | ≈ 7 GB           |
+| Contiguous United States          | ≈ 14 GB          |
+| Europe from Portugal to the Urals | ≈ 33 GB          |
+| Europe including Iceland          | ≈ 42 GB          |
+| Africa                            | ≈ 40 GB          |
+| Asia                              | ≈ 155 GB         |
+| The whole world                   | ≈ 920 GB at most |
 
-| SD card | Usable | What fits, for example |
-| --- | --- | --- |
-| 128 GB | ≈ 119 GiB | Europe, Africa, India and the United States together (≈ 100 GB) |
-| 256 GB | ≈ 238 GiB | Europe and all of Asia (≈ 195 GB), or Europe at zoom 0–14 (≈ 160 GB) |
-| 1 TB | ≈ 931 GiB | the whole world at zoom 0–13 |
+| SD card | Usable    | What fits, for example                                               |
+| ------- | --------- | -------------------------------------------------------------------- |
+| 128 GB  | ≈ 119 GiB | Europe, Africa, India and the United States together (≈ 100 GB)      |
+| 256 GB  | ≈ 238 GiB | Europe and all of Asia (≈ 195 GB), or Europe at zoom 0-14 (≈ 160 GB) |
+| 1 TB    | ≈ 931 GiB | the whole world at zoom 0-13                                         |
 
 ### Two maps at once
 
@@ -79,21 +79,21 @@ The **Games** tile among the apps opens a folder with **Chess**, **Tic-tac-toe**
 
 **Why they're there:** an emergency doesn't only consist of frightening moments. Very often it's mostly waiting: for the storm to pass, for the water to drop, for help to arrive, for the power to come back, or for daylight, hour after hour and sometimes day after day, without a phone that works, a television or the internet. That can be extremely boring, and long stretches of boredom and worry wear a person down. The games are there so you have something to occupy your mind with, and don't go coo-koo while you wait.
 
-| | |
-| --- | --- |
-| ![Chess against the device](docs/screenshots/game-chess-military.png) | ![Tic-tac-toe](docs/screenshots/game-tictactoe-military.png) |
-| **Chess** | **Tic-tac-toe** |
-| ![Minesweeper](docs/screenshots/game-mines-military.png) | ![Snake](docs/screenshots/game-snake-military.png) |
-| **Mines** | **Snake** |
+|                                                                              |                                                                                   |
+| ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| ![Chess against the device](docs/screenshots/game-chess-military.png)        | ![Tic-tac-toe](docs/screenshots/game-tictactoe-military.png)                      |
+| **Chess**                                                                    | **Tic-tac-toe**                                                                   |
+| ![Minesweeper](docs/screenshots/game-mines-military.png)                     | ![Snake](docs/screenshots/game-snake-military.png)                                |
+| **Mines**                                                                    | **Snake**                                                                         |
 | ![Connect 4 against the device](docs/screenshots/game-connect4-military.png) | ![Sudoku, with two clashing 5s in red](docs/screenshots/game-sudoku-military.png) |
-| **Connect 4** | **Sudoku** |
+| **Connect 4**                                                                | **Sudoku**                                                                        |
 
 - **Chess**: against the device at three levels (Easy, Normal, Hard), with all the rules: castling, en passant, promotion, check, mate and the draws. The device thinks in a task of its own, so the screen keeps responding; **Undo** takes back your last move and its answer. **Chess 2P** is the same board for two players.
 - **Tic-tac-toe**: against the device (Easy, Normal, Hard: on Hard it always plays the best move, so the best you can do is a draw), or **Tic-tac-toe 2P** for two players.
 - **Mines**: Minesweeper on a 10 × 8 field with 10, 14 or 18 mines. The mines are laid after the first cell is opened, never on or next to it. Tap or the arrows / W A S D move the selector, Space or the trackball press opens a cell and F flags it (or switch **Dig** to **Flag**); opening a number with as many flags around it opens its other neighbours. The best time per level is kept.
 - **Snake**: a 20 × 16 field at three speeds (Slow, Normal, Fast), with the best score of each kept. The trackball, arrows or W A S D steer, a tap turns towards it, and Space or the trackball press starts and pauses. Closing the game pauses it.
-- **Connect 4**: against the device (Easy, Normal, Hard: a search five moves deep), or **Connect 4 2P** for two players. Left / Right or A / D pick a column and Enter, Space or S drops a piece, 1–7 drop in that column, and on the touchscreen a tap picks a column and a second tap drops.
-- **Sudoku**: random puzzles with a single solution at three levels (Easy 40 clues, Normal 32, Hard as few as it gets, 25 to 28). The selector moves as in Mines; Space or the trackball press activates a cell, then a number key (or the T-Deck letter it's printed on, no Alt needed) puts the number, Up and Down change it and Esc undoes. Clashing numbers are red, the cells with the selected number are tinted, and a 1–9 pad beside the grid is for touch. The best time per level is kept.
+- **Connect 4**: against the device (Easy, Normal, Hard: a search five moves deep), or **Connect 4 2P** for two players. Left / Right or A / D pick a column and Enter, Space or S drops a piece, 1-7 drop in that column, and on the touchscreen a tap picks a column and a second tap drops.
+- **Sudoku**: random puzzles with a single solution at three levels (Easy 40 clues, Normal 32, Hard as few as it gets, 25 to 28). The selector moves as in Mines; Space or the trackball press activates a cell, then a number key (or the T-Deck letter it's printed on, no Alt needed) puts the number, Up and Down change it and Esc undoes. Clashing numbers are red, the cells with the selected number are tinted, and a 1-9 pad beside the grid is for touch. The best time per level is kept.
 
 In all games H J K L also work like A S W D.
 
@@ -110,12 +110,12 @@ Making this reliable also fixed two crashes in the LVGL graphics library (JPEG s
 
 ## Android-style swipe pattern lock
 
-The upstream screen and settings locks didn't work on the T-Deck (the PIN screen dimmed away right after waking up, and typed digits went into the hidden screen behind it). They are fixed here, and besides a **PIN** (1–16 digits) and a **TEXT** password (up to 32 characters) the lock can now be a **SWIPE** pattern, as on Android:
+The upstream screen and settings locks didn't work on the T-Deck (the PIN screen dimmed away right after waking up, and typed digits went into the hidden screen behind it). They are fixed here, and besides a **PIN** (1-16 digits) and a **TEXT** password (up to 32 characters) the lock can now be a **SWIPE** pattern, as on Android:
 
 ![The SWIPE lock screen in the Military theme, with a Z-shaped pattern being drawn](docs/screenshots/pattern-lock-military.png)
 
 - The pattern goes over 3×3 dots and uses at least 4 of them; a dot passed over on the way to the next is joined too. _Set pattern_ opens a page where the pattern is drawn twice.
-- On the T-Deck keyboard the pattern can also be typed with `w e r / s d f / z x c` (the same 3×3 grid) or 1–9, with Backspace to remove a dot and Enter to unlock.
+- On the T-Deck keyboard the pattern can also be typed with `w e r / s d f / z x c` (the same 3×3 grid) or 1-9, with Backspace to remove a dot and Enter to unlock.
 - The lock type is chosen on a triangle under _Settings → Lock_: a knob slides to the corner you tap (SWIPE at the top, PIN bottom left, TEXT bottom right), or Enter and the arrow keys move it.
 
 There are three locks, each switched on separately: the **Screen Lock** (after every boot and every time the screen wakes up), the **Settings Lock** and the **Messages Lock**. A wrong entry is cleared with a "wrong pattern" (or PIN / password) message, the lock screen stays until it's unlocked, and settings or messages that were unlocked are locked again when the screen goes off. The lock is stored in `/prefs/uilock.dat`.
@@ -134,10 +134,10 @@ The track being logged is drawn on the map live. Everything is kept on the SD ca
 
 ## Timer, alarms and stopwatch
 
-| | | |
-| --- | --- | --- |
+|                                                                                    |                                                                                                                |                                                                                       |
+| ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
 | ![The timer counting down from 5 minutes](docs/screenshots/app-timer-military.png) | ![Three alarms: weekdays, weekends and a switched-off one-time alarm](docs/screenshots/app-alarm-military.png) | ![The stopwatch running with three laps](docs/screenshots/app-stopwatch-military.png) |
-| **Timer** | **Alarm** | **Stopwatch** |
+| **Timer**                                                                          | **Alarm**                                                                                                      | **Stopwatch**                                                                         |
 
 ### Timer
 
