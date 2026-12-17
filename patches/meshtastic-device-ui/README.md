@@ -78,3 +78,7 @@ the series as commits named `NNNN-name` in a device-ui git clone and run
 - `0049-trig.patch` <- 0132 trig
 - `0050-compass.patch` <- 0133 compass
 - `0051-map-direction.patch` <- 0134 map-direction, 0135 map-direction-compass
+
+Patches added after the reorganization (new features, one patch each):
+
+- `0052-browser.patch`: the Browser app in the main overview, a text browser in the way of Lynx (comms/WebBrowser.h, WebRender.cpp, WebFetch.cpp)

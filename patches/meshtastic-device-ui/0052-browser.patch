@@ -1,0 +1,3688 @@
+diff --git a/include/comms/WebBrowser.h b/include/comms/WebBrowser.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..92044c136cf97d16e1fe78f416639913710677e0
+--- /dev/null
++++ b/include/comms/WebBrowser.h
+@@ -0,0 +1,222 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <limits>
++#include <string>
++#include <vector>
++#ifdef ESP_PLATFORM
++#include <esp_heap_caps.h>
++#endif
++
++/**
++ * The browser app: a small text browser in the way of Lynx. A page is fetched (HTTP and HTTPS, redirects,
++ * GET and POST forms) by a worker in the background and turned into lines of text of a fixed width, with
++ * the links and form fields as spans on them. Everything a page takes (the HTML, the text, the links) is
++ * kept in PSRAM where there is PSRAM, and only while the browser is open
++ */
++namespace web
++{
++// an allocator that takes PSRAM where there is PSRAM (small blocks would otherwise go to the internal RAM)
++template <typename T> struct PsramAlloc {
++    typedef T value_type;
++    PsramAlloc() = default;
++    template <typename U> PsramAlloc(const PsramAlloc<U> &) {}
++    T *allocate(size_t n)
++    {
++        void *p = nullptr;
++#ifdef ESP_PLATFORM
++        p = heap_caps_malloc(n * sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++#endif
++        if (!p)
++            p = malloc(n * sizeof(T));
++        if (!p)
++            abort();
++        return static_cast<T *>(p);
++    }
++    void deallocate(T *p, size_t) { free(p); }
++    template <typename U> bool operator==(const PsramAlloc<U> &) const { return true; }
++    template <typename U> bool operator!=(const PsramAlloc<U> &) const { return false; }
++};
++
++typedef std::basic_string<char, std::char_traits<char>, PsramAlloc<char>> pstring;
++template <typename T> using pvector = std::vector<T, PsramAlloc<T>>;
++
++inline std::string str(const pstring &s)
++{
++    return std::string(s.data(), s.size());
++}
++inline pstring pstr(const std::string &s)
++{
++    return pstring(s.data(), s.size());
++}
++
++// ---------- URLs
++
++// href against base (RFC 3986, enough for the web), without the fragment when dropFragment
++pstring resolveUrl(const pstring &base, const pstring &href);
++// the scheme in lower case ("http", "https", "about", "mailto"...), "" when there is none
++pstring urlScheme(const pstring &url);
++// the URL without "#fragment", and the fragment alone
++pstring urlWithoutFragment(const pstring &url);
++pstring urlFragment(const pstring &url);
++// application/x-www-form-urlencoded
++void formEncode(pstring &out, const pstring &s);
++// what is sent: spaces and bytes above 127 as %XX
++pstring urlForRequest(const pstring &url);
++// split http(s)://host:port/path?query; false when it isn't http or https
++bool splitUrl(const pstring &url, bool &https, pstring &host, int &port, pstring &path);
++
++// ---------- the HTTP response, fed as it comes
++
++class HttpResponse
++{
++  public:
++    explicit HttpResponse(size_t maxBody) : maxBody(maxBody) {}
++    // false when it's malformed; done() once the whole body is there (or the cap is reached)
++    bool feed(const char *data, size_t len);
++    // the connection closed: the end of the body when it had no length
++    void closed(void);
++    bool headersDone(void) const { return stage >= eBody; }
++    bool done(void) const { return stage == eDone; }
++    bool truncated(void) const { return cut; }
++    int status = 0;
++    pstring location, contentType;
++    pstring body;
++    size_t received(void) const { return body.size(); }
++
++  private:
++    enum { eHead, eBody, eChunkSize, eChunkData, eChunkEnd, eTrailer, eDone } stage = eHead;
++    size_t maxBody;
++    pstring head;
++    long long length = -1; // Content-Length, -1 without
++    bool chunked = false;
++    unsigned long long chunkLeft = 0;
++    pstring line;
++    bool cut = false;
++    bool header(void);
++    void add(const char *data, size_t len);
++};
++
++// ---------- a page as text
++
++enum : uint8_t { eLineText, eLineHeading, eLinePre };
++
++struct Line {
++    uint32_t off;  // in Doc::text
++    uint16_t len;  // bytes
++    uint16_t cols; // characters
++    uint8_t kind;
++};
++
++// a link or a form field on a line, in characters
++struct Span {
++    uint32_t line;
++    uint16_t col, end;
++    uint16_t link; // index in Doc::links
++};
++
++enum : uint8_t { eFieldNone, eFieldText, eFieldPassword, eFieldHidden, eFieldSubmit, eFieldCheck, eFieldRadio, eFieldSelect, eFieldTextarea };
++
++struct Link {
++    uint32_t urlOff, urlLen; // in Doc::strings (a link); a field's name
++    uint32_t valOff, valLen; // a field's value in Doc::strings (for a select: its options, "\n" between)
++    uint32_t line;           // the first line it's on
++    uint16_t form;           // a field's form
++    uint8_t field;           // eFieldNone for a link
++    uint8_t checked;         // a check box or radio button; a select: the chosen option
++};
++
++struct Form {
++    uint32_t actionOff, actionLen; // in Doc::strings, resolved
++    bool post;
++};
++
++struct Anchor {
++    uint32_t nameOff, nameLen; // in Doc::strings
++    uint32_t line;
++};
++
++struct Doc {
++    pstring title;
++    pstring text;    // the lines, one after the other
++    pstring strings; // URLs, names and values
++    pvector<Line> lines;
++    pvector<Span> spans; // in the order of the lines
++    pvector<Link> links; // in the order they're on the page
++    pvector<Form> forms;
++    pvector<Anchor> anchors;
++    pstring base; // the URL links are resolved against
++    void clear(void);
++    pstring get(uint32_t off, uint32_t len) const { return strings.substr(off, len); }
++    pstring url(const Link &l) const { return get(l.urlOff, l.urlLen); }
++    pstring value(const Link &l) const { return get(l.valOff, l.valLen); }
++    pstring lineText(size_t i) const { return text.substr(lines[i].off, lines[i].len); }
++    int anchorLine(const pstring &name) const;
++};
++
++// values the reader changed in a page's form fields, by field index (kept when the page is drawn again)
++struct FieldValue {
++    uint16_t link;
++    uint8_t checked;
++    pstring value;
++};
++
++/**
++ * @brief the page as lines of at most cols characters; html false for plain text. The characters are
++ *        those of the browser's font: what it doesn't have becomes something close, or '?'
++ */
++void render(const pstring &body, const pstring &contentType, bool html, const pstring &baseUrl, int cols, Doc &out,
++            const pvector<FieldValue> *values = nullptr);
++// the charset of a page, from its Content-Type or its <meta>, lower case ("" when it doesn't say)
++pstring pageCharset(const pstring &body, const pstring &contentType);
++// what a form sends: the fields of form (with the given values), and the submit button pressed (or -1)
++pstring formData(const Doc &doc, uint16_t form, int submit, const pvector<FieldValue> &values);
++
++// ---------- fetching, in the background (a task with its stack in PSRAM on the T-Deck, a thread in the simulator)
++
++enum class FetchState { Idle, Busy, Done, Failed };
++
++struct Result {
++    int status = 0;
++    pstring url; // after redirects
++    pstring contentType;
++    pstring body;
++    pstring error;
++    bool truncated = false;
++};
++
++constexpr size_t maxPage = 768 * 1024;
++
++// false when it can't start (one is still running)
++bool fetchStart(const pstring &url, const pstring &postBody = pstring());
++FetchState fetchState(void);
++// what it's doing, for the status line ("Connecting to example.com", "Reading 12 KB")
++std::string fetchProgress(void);
++// the result once Done or Failed; the state goes back to Idle
++Result fetchTake(void);
++// stops it as soon as it can; the result is dropped
++void fetchCancel(void);
++
++// ---------- WiFi (on the T-Deck: our own, as a station; in the simulator: the computer's)
++
++struct Network {
++    std::string ssid;
++    int rssi;
++    bool open;
++};
++
++enum class WifiState { Off, Scanning, Scanned, Connecting, Connected, Failed };
++
++// true when there's a network already (the firmware's WiFi, the computer in the simulator)
++bool wifiShared(void);
++bool wifiScan(void);
++WifiState wifiState(void);
++std::vector<Network> wifiNetworks(void);
++bool wifiConnect(const std::string &ssid, const std::string &psk);
++std::string wifiSsid(void);
++std::string wifiIp(void);
++// off again, if it was us who started it
++void wifiStop(void);
++} // namespace web
+diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
+index 3c6d63853a055203089d0856dc647ac85d11928f..d4a07d944968ac43bc8c2969f9d759d1bb649b9e 100644
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -86,6 +86,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     // the WUI takes every key and the trackball while it's open; true when it did
+     static bool wuiKey(lv_indev_t *indev, uint32_t key);
+     static bool wuiEncoder(lv_indev_t *indev, lv_indev_data_t *data);
++    // the browser takes every key and the trackball while it's open; true when it did
++    static bool browserKey(lv_indev_t *indev, uint32_t key);
++    static bool browserEncoder(lv_indev_t *indev, lv_indev_data_t *data);
+     // Bluetooth files takes every key and the trackball while it's open; true when it did
+     static bool btFilesKey(lv_indev_t *indev, uint32_t key);
+     static bool btFilesEncoder(lv_indev_t *indev, lv_indev_data_t *data);
+diff --git a/source/comms/WebFetch.cpp b/source/comms/WebFetch.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..994ec5a43fc91100e3c36d42b16d1888808caf01
+--- /dev/null
++++ b/source/comms/WebFetch.cpp
+@@ -0,0 +1,507 @@
++#include "comms/WebBrowser.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstring>
++#include <mutex>
++
++#if defined(ARCH_PORTDUINO)
++#include <csignal>
++#include <sys/wait.h>
++#include <thread>
++#include <unistd.h>
++#elif defined(ARDUINO_ARCH_ESP32)
++#include <NetworkClientSecure.h>
++#include <WiFi.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#endif
++
++namespace web
++{
++namespace
++{
++const char *userAgent = "Lynx/2.9.0 libwww-FM/2.14 (WSHTF T-Deck)";
++constexpr int maxRedirects = 8;
++constexpr uint32_t idleMs = 25000; // no data this long: it failed
++
++std::atomic<int> state{(int)FetchState::Idle};
++std::atomic<bool> cancelled{false};
++std::atomic<uint32_t> jobId{0};
++std::mutex lock; // job, result and progress
++pstring jobUrl, jobPost;
++Result result;
++std::string progress;
++
++void setProgress(const std::string &p)
++{
++    std::lock_guard<std::mutex> g(lock);
++    progress = p;
++}
++
++void setProgressBytes(size_t bytes)
++{
++    char buf[40];
++    snprintf(buf, sizeof(buf), "Reading %u KB", (unsigned)(bytes / 1024));
++    setProgress(buf);
++}
++
++bool isRedirect(int status)
++{
++    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
++}
++
++#if defined(ARCH_PORTDUINO) || defined(ARDUINO_ARCH_ESP32)
++// one request; false with res.error set when it failed
++bool transfer(const pstring &url, const pstring &post, HttpResponse &r, Result &res);
++
++// the job: the requests and the redirects, then the result
++void runJob(uint32_t id)
++{
++    pstring url, post;
++    {
++        std::lock_guard<std::mutex> g(lock);
++        url = jobUrl;
++        post = jobPost;
++    }
++    Result res;
++    bool ok = false;
++    for (int hop = 0; hop <= maxRedirects && !cancelled; hop++) {
++        HttpResponse r(maxPage);
++        if (!transfer(url, post, r, res))
++            break;
++        if (isRedirect(r.status) && !r.location.empty() && hop < maxRedirects) {
++            url = resolveUrl(url, r.location);
++            if (r.status == 303 || ((r.status == 301 || r.status == 302) && !post.empty()))
++                post.clear();
++            continue;
++        }
++        res.status = r.status;
++        res.url = url;
++        res.contentType = r.contentType;
++        res.truncated = r.truncated();
++        res.body.swap(r.body);
++        ok = true;
++        break;
++    }
++    if (!ok && res.error.empty())
++        res.error = cancelled ? "Stopped" : "Too many redirects";
++    std::lock_guard<std::mutex> g(lock);
++    if (id != jobId || cancelled) {
++        state = (int)FetchState::Idle; // nobody waits for it any more
++        return;
++    }
++    result = std::move(res);
++    state = (int)(ok ? FetchState::Done : FetchState::Failed);
++}
++#endif
++
++#if defined(ARCH_PORTDUINO)
++// ---------- the simulator: curl, which gives the raw answer (curl -i --raw), read like on the T-Deck
++pid_t child = -1;
++
++bool transfer(const pstring &url, const pstring &post, HttpResponse &r, Result &res)
++{
++    bool https;
++    pstring host, path;
++    int port;
++    if (!splitUrl(url, https, host, port, path)) {
++        res.error = "Not a web address";
++        return false;
++    }
++    setProgress("Connecting to " + str(host));
++    int fds[2];
++    if (pipe(fds) != 0) {
++        res.error = "No pipe";
++        return false;
++    }
++    std::string target = str(urlForRequest(url));
++    std::string data = str(post);
++    pid_t pid = fork();
++    if (pid == 0) {
++        dup2(fds[1], 1);
++        close(fds[0]);
++        close(fds[1]);
++        std::vector<const char *> args = {"curl", "-s", "-i", "--raw", "--http1.1", "--max-time", "60", "-A", userAgent,
++                                          "-H", "Accept-Encoding: identity", "-H",
++                                          "Accept: text/html, text/plain;q=0.9, */*;q=0.1"};
++        if (!post.empty()) {
++            args.push_back("--data-raw");
++            args.push_back(data.c_str());
++        }
++        args.push_back("--");
++        args.push_back(target.c_str());
++        args.push_back(nullptr);
++        execvp("curl", (char *const *)args.data());
++        _exit(127);
++    }
++    close(fds[1]);
++    if (pid < 0) {
++        close(fds[0]);
++        res.error = "Can't start curl";
++        return false;
++    }
++    child = pid;
++    char buf[8192];
++    bool bad = false;
++    ssize_t n;
++    while (!cancelled && !r.done() && (n = read(fds[0], buf, sizeof(buf))) > 0) {
++        if (!r.feed(buf, n)) {
++            bad = true;
++            break;
++        }
++        setProgressBytes(r.received());
++    }
++    close(fds[0]);
++    kill(pid, SIGTERM);
++    int status = 0;
++    waitpid(pid, &status, 0);
++    child = -1;
++    r.closed();
++    if (cancelled) {
++        res.error = "Stopped";
++        return false;
++    }
++    if (bad || !r.headersDone()) {
++        res.error = bad ? "Not an HTTP answer" : "No answer from " + host;
++        return false;
++    }
++    return true;
++}
++
++void startWorker(uint32_t id)
++{
++    std::thread([id]() { runJob(id); }).detach();
++}
++
++void stopWorker(void)
++{
++    if (child > 0)
++        kill(child, SIGTERM);
++}
++
++#elif defined(ARDUINO_ARCH_ESP32)
++// ---------- the T-Deck: HTTP/1.1 over a socket, TLS with the built-in CA certificates (mbedTLS in PSRAM)
++bool transfer(const pstring &url, const pstring &post, HttpResponse &r, Result &res)
++{
++    bool https;
++    pstring host, path;
++    int port;
++    if (!splitUrl(url, https, host, port, path)) {
++        res.error = "Not a web address";
++        return false;
++    }
++    if (WiFi.status() != WL_CONNECTED) {
++        res.error = "No WiFi connection";
++        return false;
++    }
++    setProgress("Connecting to " + str(host));
++    NetworkClient plain;
++    NetworkClientSecure secure;
++    NetworkClient *c = &plain;
++    if (https) {
++        secure.useBuiltinCACertBundle();
++        secure.setHandshakeTimeout(20);
++        c = &secure;
++    }
++    if (!c->connect(host.c_str(), port, 15000)) {
++        char err[80] = "";
++        if (https)
++            secure.lastError(err, sizeof(err));
++        res.error = "Can't connect to " + str(host);
++        if (*err)
++            res.error += pstring(": ") + err;
++        return false;
++    }
++    pstring req = (post.empty() ? "GET " : "POST ") + path + " HTTP/1.1\r\nHost: " + host;
++    if (port != (https ? 443 : 80))
++        req += ":" + pstr(std::to_string(port));
++    req += "\r\nUser-Agent: ";
++    req += userAgent;
++    req += "\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.1\r\nAccept-Encoding: identity\r\nAccept-Language: "
++           "en\r\nConnection: close\r\n";
++    if (!post.empty())
++        req += "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " + pstr(std::to_string(post.size())) + "\r\n";
++    req += "\r\n";
++    req += post;
++    if (c->write((const uint8_t *)req.data(), req.size()) != req.size()) {
++        c->stop();
++        res.error = "Can't send to " + str(host);
++        return false;
++    }
++    setProgress("Waiting for " + str(host));
++    uint8_t buf[2048];
++    uint32_t last = millis();
++    bool bad = false;
++    while (!cancelled && !r.done()) {
++        int n = c->available() ? c->read(buf, sizeof(buf)) : 0;
++        if (n > 0) {
++            if (!r.feed((const char *)buf, n)) {
++                bad = true;
++                break;
++            }
++            last = millis();
++            setProgressBytes(r.received());
++            continue;
++        }
++        if (!c->connected())
++            break;
++        if (millis() - last > idleMs) {
++            c->stop();
++            res.error = "No answer from " + str(host);
++            return false;
++        }
++        vTaskDelay(pdMS_TO_TICKS(10));
++    }
++    c->stop();
++    r.closed();
++    if (cancelled) {
++        res.error = "Stopped";
++        return false;
++    }
++    if (bad || !r.headersDone()) {
++        res.error = bad ? "Not an HTTP answer" : "No answer from " + str(host);
++        return false;
++    }
++    return true;
++}
++
++// one worker for good, its stack in PSRAM (TLS wants a big one), so it never needs internal RAM
++TaskHandle_t worker = nullptr;
++std::atomic<uint32_t> workerJob{0};
++
++void startWorker(uint32_t id)
++{
++    workerJob = id;
++    if (!worker) {
++        auto run = [](void *) {
++            for (;;) {
++                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++                runJob(workerJob);
++            }
++        };
++        if (xTaskCreatePinnedToCoreWithCaps(run, "browser", 20 * 1024, nullptr, 1, &worker, 1, MALLOC_CAP_SPIRAM) != pdPASS) {
++            worker = nullptr;
++            std::lock_guard<std::mutex> g(lock);
++            result = Result();
++            result.error = "Not enough memory for the browser";
++            state = (int)FetchState::Failed;
++            return;
++        }
++    }
++    xTaskNotifyGive(worker);
++}
++
++void stopWorker(void) {}
++#endif
++} // namespace
++
++#if defined(ARCH_PORTDUINO) || defined(ARDUINO_ARCH_ESP32)
++bool fetchStart(const pstring &url, const pstring &postBody)
++{
++    if (state == (int)FetchState::Busy)
++        return false;
++    uint32_t id;
++    {
++        std::lock_guard<std::mutex> g(lock);
++        jobUrl = url;
++        jobPost = postBody;
++        result = Result();
++        progress = "Starting";
++        cancelled = false;
++        id = ++jobId;
++        state = (int)FetchState::Busy;
++    }
++    startWorker(id);
++    return true;
++}
++#else
++bool fetchStart(const pstring &url, const pstring &postBody)
++{
++    std::lock_guard<std::mutex> g(lock);
++    result = Result();
++    result.error = "No network on this device";
++    state = (int)FetchState::Failed;
++    return true;
++}
++#endif
++
++FetchState fetchState(void)
++{
++    return (FetchState)state.load();
++}
++
++std::string fetchProgress(void)
++{
++    std::lock_guard<std::mutex> g(lock);
++    return progress;
++}
++
++Result fetchTake(void)
++{
++    std::lock_guard<std::mutex> g(lock);
++    Result r = std::move(result);
++    result = Result();
++    if (state != (int)FetchState::Busy)
++        state = (int)FetchState::Idle;
++    return r;
++}
++
++void fetchCancel(void)
++{
++    if (state != (int)FetchState::Busy)
++        return;
++    cancelled = true;
++#if defined(ARCH_PORTDUINO) || defined(ARDUINO_ARCH_ESP32)
++    stopWorker();
++#endif
++    // the worker sees it, ends, and sets the state to Idle (it's still Busy until then)
++}
++
++// ---------- WiFi
++
++#if defined(ARDUINO_ARCH_ESP32)
++namespace
++{
++bool ownWifi = false;
++WifiState wstate = WifiState::Off;
++std::vector<Network> nets;
++uint32_t connectStart = 0;
++std::string connectSsid;
++} // namespace
++
++bool wifiShared(void)
++{
++    return !ownWifi && WiFi.getMode() != WIFI_OFF && WiFi.status() == WL_CONNECTED;
++}
++
++bool wifiScan(void)
++{
++    if (!ownWifi) {
++        WiFi.persistent(false);
++        if (!WiFi.mode(WIFI_STA))
++            return false;
++        ownWifi = true;
++    }
++    WiFi.scanDelete();
++    if (WiFi.scanNetworks(true, false) == WIFI_SCAN_FAILED) {
++        wstate = WifiState::Failed;
++        return false;
++    }
++    wstate = WifiState::Scanning;
++    return true;
++}
++
++WifiState wifiState(void)
++{
++    if (wstate == WifiState::Scanning) {
++        int16_t n = WiFi.scanComplete();
++        if (n >= 0) {
++            nets.clear();
++            for (int i = 0; i < n; i++) {
++                std::string ssid = WiFi.SSID(i).c_str();
++                if (ssid.empty())
++                    continue;
++                bool seen = false;
++                for (Network &o : nets)
++                    if (o.ssid == ssid) {
++                        o.rssi = std::max<int>(o.rssi, WiFi.RSSI(i));
++                        seen = true;
++                    }
++                if (!seen)
++                    nets.push_back(Network{ssid, WiFi.RSSI(i), WiFi.encryptionType(i) == WIFI_AUTH_OPEN});
++            }
++            std::sort(nets.begin(), nets.end(), [](const Network &a, const Network &b) { return a.rssi > b.rssi; });
++            WiFi.scanDelete();
++            wstate = WifiState::Scanned;
++        } else if (n == WIFI_SCAN_FAILED) {
++            wstate = WifiState::Failed;
++        }
++    } else if (wstate == WifiState::Connecting) {
++        wl_status_t s = WiFi.status();
++        if (s == WL_CONNECTED)
++            wstate = WifiState::Connected;
++        else if (s == WL_CONNECT_FAILED || s == WL_NO_SSID_AVAIL || millis() - connectStart > 25000)
++            wstate = WifiState::Failed;
++    } else if (wstate == WifiState::Connected && WiFi.status() != WL_CONNECTED) {
++        wstate = WifiState::Connecting; // it reconnects by itself
++        connectStart = millis();
++    }
++    return wstate;
++}
++
++std::vector<Network> wifiNetworks(void)
++{
++    return nets;
++}
++
++bool wifiConnect(const std::string &ssid, const std::string &psk)
++{
++    if (!ownWifi && !wifiScan())
++        return false;
++    WiFi.scanDelete();
++    WiFi.disconnect(false);
++    connectSsid = ssid;
++    WiFi.begin(ssid.c_str(), psk.empty() ? nullptr : psk.c_str());
++    WiFi.setSleep(false);
++    connectStart = millis();
++    wstate = WifiState::Connecting;
++    return true;
++}
++
++std::string wifiSsid(void)
++{
++    return WiFi.status() == WL_CONNECTED ? std::string(WiFi.SSID().c_str()) : connectSsid;
++}
++
++std::string wifiIp(void)
++{
++    return WiFi.status() == WL_CONNECTED ? std::string(WiFi.localIP().toString().c_str()) : std::string();
++}
++
++void wifiStop(void)
++{
++    if (!ownWifi)
++        return;
++    WiFi.disconnect(true);
++    WiFi.mode(WIFI_OFF);
++    ownWifi = false;
++    wstate = WifiState::Off;
++}
++#else
++// the simulator uses the computer's network
++bool wifiShared(void)
++{
++#if defined(ARCH_PORTDUINO)
++    return true;
++#else
++    return false;
++#endif
++}
++bool wifiScan(void)
++{
++    return false;
++}
++WifiState wifiState(void)
++{
++    return wifiShared() ? WifiState::Connected : WifiState::Off;
++}
++std::vector<Network> wifiNetworks(void)
++{
++    return {};
++}
++bool wifiConnect(const std::string &, const std::string &)
++{
++    return false;
++}
++std::string wifiSsid(void)
++{
++    return "";
++}
++std::string wifiIp(void)
++{
++    return "";
++}
++void wifiStop(void) {}
++#endif
++} // namespace web
+diff --git a/source/comms/WebRender.cpp b/source/comms/WebRender.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..52d417469dfab53895459953035023a1b072d813
+--- /dev/null
++++ b/source/comms/WebRender.cpp
+@@ -0,0 +1,1548 @@
++#include "comms/WebBrowser.h"
++
++#include <algorithm>
++#include <cctype>
++#include <cstring>
++
++namespace web
++{
++namespace
++{
++inline char lower(char c)
++{
++    return c >= 'A' && c <= 'Z' ? c + 32 : c;
++}
++
++bool startsWithNoCase(const pstring &s, size_t at, const char *what)
++{
++    for (size_t k = 0; what[k]; k++)
++        if (at + k >= s.size() || lower(s[at + k]) != what[k])
++            return false;
++    return true;
++}
++
++
++pstring lowered(pstring s)
++{
++    for (char &c : s)
++        c = lower(c);
++    return s;
++}
++
++pstring trimmed(const pstring &s)
++{
++    size_t a = 0, b = s.size();
++    while (a < b && (unsigned char)s[a] <= ' ')
++        a++;
++    while (b > a && (unsigned char)s[b - 1] <= ' ')
++        b--;
++    return s.substr(a, b - a);
++}
++
++void putUtf8(pstring &out, uint32_t cp)
++{
++    if (cp < 0x80) {
++        out += (char)cp;
++    } else if (cp < 0x800) {
++        out += (char)(0xc0 | (cp >> 6));
++        out += (char)(0x80 | (cp & 0x3f));
++    } else if (cp < 0x10000) {
++        out += (char)(0xe0 | (cp >> 12));
++        out += (char)(0x80 | ((cp >> 6) & 0x3f));
++        out += (char)(0x80 | (cp & 0x3f));
++    } else {
++        out += (char)(0xf0 | (cp >> 18));
++        out += (char)(0x80 | ((cp >> 12) & 0x3f));
++        out += (char)(0x80 | ((cp >> 6) & 0x3f));
++        out += (char)(0x80 | (cp & 0x3f));
++    }
++}
++
++// windows-1252's 0x80 - 0x9f
++const uint16_t cp1252[32] = {0x20ac, 0x81,   0x201a, 0x192,  0x201e, 0x2026, 0x2020, 0x2021, 0x2c6,  0x2030, 0x160,
++                             0x2039, 0x152,  0x8d,   0x17d,  0x8f,   0x90,   0x2018, 0x2019, 0x201c, 0x201d, 0x2022,
++                             0x2013, 0x2014, 0x2dc,  0x2122, 0x161,  0x203a, 0x153,  0x9d,   0x17e,  0x178};
++
++// the next character of s at i (UTF-8, or Latin-1 / windows-1252 when latin1, or where it isn't UTF-8)
++uint32_t nextChar(const pstring &s, size_t &i, bool latin1)
++{
++    unsigned char c = s[i++];
++    if (c < 0x80)
++        return c;
++    if (!latin1) {
++        int extra = c >= 0xf0 && c < 0xf8 ? 3 : c >= 0xe0 ? 2 : c >= 0xc2 && c < 0xe0 ? 1 : 0;
++        if (extra && i + extra <= s.size()) {
++            uint32_t cp = c & (0x3f >> extra);
++            bool ok = true;
++            for (int k = 0; k < extra && ok; k++) {
++                unsigned char d = s[i + k];
++                ok = (d & 0xc0) == 0x80;
++                cp = cp << 6 | (d & 0x3f);
++            }
++            if (ok) {
++                i += extra;
++                return cp;
++            }
++        }
++    }
++    return c >= 0x80 && c < 0xa0 ? cp1252[c - 0x80] : c;
++}
++
++/**
++ * @brief what the font has for cp: the font of the browser has ASCII, Latin-1, Latin Extended-A, the bullet,
++ *        the ellipsis, the arrows and the full block; quotes, dashes and spaces become their ASCII look-alikes.
++ *        "" for what isn't shown at all
++ */
++const char *glyphFor(uint32_t cp, char *buf)
++{
++    if (cp >= 0x20 && cp < 0x7f) {
++        buf[0] = (char)cp;
++        buf[1] = 0;
++        return buf;
++    }
++    if (cp == 0xad || (cp >= 0x200b && cp <= 0x200f) || cp == 0xfeff || (cp >= 0x300 && cp < 0x370) || cp == 0x2060 ||
++        (cp >= 0xfe00 && cp <= 0xfe0f) || cp < 0x20 || (cp >= 0x7f && cp < 0xa0))
++        return "";
++    if ((cp >= 0xa0 && cp < 0x180) || cp == 0x2022 || cp == 0x2026 || (cp >= 0x2190 && cp <= 0x2193) || cp == 0x2588) {
++        pstring s;
++        putUtf8(s, cp);
++        memcpy(buf, s.data(), s.size());
++        buf[s.size()] = 0;
++        return buf;
++    }
++    switch (cp) {
++    case 0x2018:
++    case 0x2019:
++    case 0x201a:
++    case 0x201b:
++    case 0x2032:
++    case 0x2039:
++    case 0x203a:
++        return "'";
++    case 0x201c:
++    case 0x201d:
++    case 0x201e:
++    case 0x201f:
++    case 0x2033:
++        return "\"";
++    case 0x2010:
++    case 0x2011:
++    case 0x2012:
++    case 0x2013:
++    case 0x2014:
++    case 0x2015:
++    case 0x2212:
++    case 0x2500:
++        return "-";
++    case 0x2122:
++        return "(TM)";
++    case 0x20ac:
++        return "EUR";
++    case 0x2020:
++    case 0x2021:
++    case 0x2217:
++        return "*";
++    case 0x21d2:
++        return "=>";
++    case 0x2264:
++        return "<=";
++    case 0x2265:
++        return ">=";
++    case 0x2260:
++        return "!=";
++    case 0x2248:
++        return "~";
++    case 0x25b2:
++    case 0x25b4:
++        return "^";
++    case 0x25bc:
++    case 0x25be:
++        return "v";
++    case 0x25b6:
++    case 0x25ba:
++    case 0x276f:
++    case 0x203b:
++        return ">";
++    case 0x25c0:
++    case 0x25c4:
++    case 0x276e:
++        return "<";
++    case 0x2713:
++    case 0x2714:
++        return "v";
++    case 0x2715:
++    case 0x2716:
++    case 0x2717:
++    case 0x2718:
++        return "x";
++    case 0x2219:
++    case 0x22c5:
++    case 0x25cf:
++    case 0x25e6:
++    case 0x2043:
++        return "\xe2\x80\xa2"; // bullet
++    case 0x2044:
++    case 0x2215:
++        return "/";
++    }
++    if ((cp >= 0x2000 && cp <= 0x200a) || cp == 0x202f || cp == 0x205f || cp == 0x3000)
++        return " ";
++    return "?";
++}
++
++struct Entity {
++    const char *name;
++    uint16_t cp;
++};
++
++// the named characters that matter (Latin-1 and the common punctuation)
++const Entity entities[] = {
++    {"amp", '&'},       {"lt", '<'},        {"gt", '>'},        {"quot", '"'},      {"apos", '\''},     {"nbsp", 0xa0},
++    {"iexcl", 0xa1},    {"cent", 0xa2},     {"pound", 0xa3},    {"curren", 0xa4},   {"yen", 0xa5},      {"brvbar", 0xa6},
++    {"sect", 0xa7},     {"uml", 0xa8},      {"copy", 0xa9},     {"ordf", 0xaa},     {"laquo", 0xab},    {"not", 0xac},
++    {"shy", 0xad},      {"reg", 0xae},      {"macr", 0xaf},     {"deg", 0xb0},      {"plusmn", 0xb1},   {"sup2", 0xb2},
++    {"sup3", 0xb3},     {"acute", 0xb4},    {"micro", 0xb5},    {"para", 0xb6},     {"middot", 0xb7},   {"cedil", 0xb8},
++    {"sup1", 0xb9},     {"ordm", 0xba},     {"raquo", 0xbb},    {"frac14", 0xbc},   {"frac12", 0xbd},   {"frac34", 0xbe},
++    {"iquest", 0xbf},   {"Agrave", 0xc0},   {"Aacute", 0xc1},   {"Acirc", 0xc2},    {"Atilde", 0xc3},   {"Auml", 0xc4},
++    {"Aring", 0xc5},    {"AElig", 0xc6},    {"Ccedil", 0xc7},   {"Egrave", 0xc8},   {"Eacute", 0xc9},   {"Ecirc", 0xca},
++    {"Euml", 0xcb},     {"Igrave", 0xcc},   {"Iacute", 0xcd},   {"Icirc", 0xce},    {"Iuml", 0xcf},     {"ETH", 0xd0},
++    {"Ntilde", 0xd1},   {"Ograve", 0xd2},   {"Oacute", 0xd3},   {"Ocirc", 0xd4},    {"Otilde", 0xd5},   {"Ouml", 0xd6},
++    {"times", 0xd7},    {"Oslash", 0xd8},   {"Ugrave", 0xd9},   {"Uacute", 0xda},   {"Ucirc", 0xdb},    {"Uuml", 0xdc},
++    {"Yacute", 0xdd},   {"THORN", 0xde},    {"szlig", 0xdf},    {"agrave", 0xe0},   {"aacute", 0xe1},   {"acirc", 0xe2},
++    {"atilde", 0xe3},   {"auml", 0xe4},     {"aring", 0xe5},    {"aelig", 0xe6},    {"ccedil", 0xe7},   {"egrave", 0xe8},
++    {"eacute", 0xe9},   {"ecirc", 0xea},    {"euml", 0xeb},     {"igrave", 0xec},   {"iacute", 0xed},   {"icirc", 0xee},
++    {"iuml", 0xef},     {"eth", 0xf0},      {"ntilde", 0xf1},   {"ograve", 0xf2},   {"oacute", 0xf3},   {"ocirc", 0xf4},
++    {"otilde", 0xf5},   {"ouml", 0xf6},     {"divide", 0xf7},   {"oslash", 0xf8},   {"ugrave", 0xf9},   {"uacute", 0xfa},
++    {"ucirc", 0xfb},    {"uuml", 0xfc},     {"yacute", 0xfd},   {"thorn", 0xfe},    {"yuml", 0xff},     {"OElig", 0x152},
++    {"oelig", 0x153},   {"Scaron", 0x160},  {"scaron", 0x161},  {"Yuml", 0x178},    {"ensp", 0x2002},   {"emsp", 0x2003},
++    {"thinsp", 0x2009}, {"zwnj", 0x200c},   {"zwj", 0x200d},    {"ndash", 0x2013},  {"mdash", 0x2014},  {"lsquo", 0x2018},
++    {"rsquo", 0x2019},  {"sbquo", 0x201a},  {"ldquo", 0x201c},  {"rdquo", 0x201d},  {"bdquo", 0x201e},  {"dagger", 0x2020},
++    {"Dagger", 0x2021}, {"bull", 0x2022},   {"hellip", 0x2026}, {"prime", 0x2032},  {"lsaquo", 0x2039}, {"rsaquo", 0x203a},
++    {"euro", 0x20ac},   {"trade", 0x2122},  {"larr", 0x2190},   {"uarr", 0x2191},   {"rarr", 0x2192},   {"darr", 0x2193},
++    {"minus", 0x2212},  {"le", 0x2264},     {"ge", 0x2265},     {"ne", 0x2260},     {"rArr", 0x21d2},   {"middot", 0xb7},
++};
++
++// an entity at s[i] ('&'): its character and i after it; false when it isn't one
++bool entityAt(const pstring &s, size_t &i, uint32_t &cp)
++{
++    size_t j = i + 1;
++    if (j < s.size() && s[j] == '#') {
++        j++;
++        bool hex = j < s.size() && (s[j] == 'x' || s[j] == 'X');
++        if (hex)
++            j++;
++        uint32_t v = 0;
++        size_t start = j;
++        while (j < s.size() && j - start < 8 && (hex ? isxdigit((unsigned char)s[j]) : isdigit((unsigned char)s[j]))) {
++            char c = s[j++];
++            v = v * (hex ? 16 : 10) + (isdigit((unsigned char)c) ? c - '0' : lower(c) - 'a' + 10);
++        }
++        if (j == start)
++            return false;
++        if (j < s.size() && s[j] == ';')
++            j++;
++        if (v >= 0x80 && v < 0xa0)
++            v = cp1252[v - 0x80];
++        cp = v == 0 || v > 0x10ffff ? 0xfffd : v;
++        i = j;
++        return true;
++    }
++    size_t start = j;
++    while (j < s.size() && j - start < 10 && isalnum((unsigned char)s[j]))
++        j++;
++    if (j == start)
++        return false;
++    bool semi = j < s.size() && s[j] == ';';
++    for (const Entity &e : entities) {
++        size_t n = strlen(e.name);
++        if (n == j - start && s.compare(start, n, e.name) == 0) {
++            // without the ';' only the old ones
++            if (!semi && !(n <= 4 && (e.cp == '&' || e.cp == '<' || e.cp == '>' || e.cp == '"' || e.cp == 0xa0 || e.cp == 0xa9)))
++                return false;
++            cp = e.cp;
++            i = j + (semi ? 1 : 0);
++            return true;
++        }
++    }
++    return false;
++}
++
++// decoded text (entities, the charset) of s, with its whitespace collapsed when collapse
++pstring decodeText(const pstring &s, bool latin1, bool collapse)
++{
++    pstring out;
++    bool space = false;
++    for (size_t i = 0; i < s.size();) {
++        uint32_t cp;
++        if (s[i] == '&' && entityAt(s, i, cp)) {
++        } else {
++            cp = nextChar(s, i, latin1);
++        }
++        if (collapse && (cp == ' ' || cp == '\n' || cp == '\r' || cp == '\t' || cp == '\f')) {
++            space = !out.empty();
++            continue;
++        }
++        if (space)
++            out += ' ';
++        space = false;
++        putUtf8(out, cp);
++    }
++    return out;
++}
++
++struct Attr {
++    pstring name, value;
++};
++
++struct Tag {
++    pstring name; // lower case, without '/'
++    bool closing = false;
++    pvector<Attr> attrs;
++    const pstring *get(const char *n) const
++    {
++        for (const Attr &a : attrs)
++            if (a.name == n)
++                return &a.value;
++        return nullptr;
++    }
++    bool has(const char *n) const { return get(n) != nullptr; }
++};
++
++// a tag at s[i] ('<'): parsed, i after its '>'; false when it isn't one
++bool parseTag(const pstring &s, size_t &i, Tag &tag, bool latin1)
++{
++    size_t j = i + 1, n = s.size();
++    tag.closing = j < n && s[j] == '/';
++    if (tag.closing)
++        j++;
++    if (j >= n || !isalpha((unsigned char)s[j]))
++        return false;
++    tag.name.clear();
++    tag.attrs.clear();
++    while (j < n && (isalnum((unsigned char)s[j]) || s[j] == '-' || s[j] == ':' || s[j] == '_'))
++        tag.name += lower(s[j++]);
++    for (;;) {
++        while (j < n && (isspace((unsigned char)s[j]) || s[j] == '/'))
++            j++;
++        if (j >= n) {
++            i = n;
++            return true;
++        }
++        if (s[j] == '>') {
++            i = j + 1;
++            return true;
++        }
++        Attr a;
++        while (j < n && !isspace((unsigned char)s[j]) && s[j] != '=' && s[j] != '>' && !(s[j] == '/' && j + 1 < n && s[j + 1] == '>'))
++            a.name += lower(s[j++]);
++        while (j < n && isspace((unsigned char)s[j]))
++            j++;
++        if (j < n && s[j] == '=') {
++            j++;
++            while (j < n && isspace((unsigned char)s[j]))
++                j++;
++            size_t start = j;
++            if (j < n && (s[j] == '"' || s[j] == '\'')) {
++                char q = s[j++];
++                start = j;
++                while (j < n && s[j] != q)
++                    j++;
++                a.value = decodeText(s.substr(start, j - start), latin1, false);
++                if (j < n)
++                    j++;
++            } else {
++                while (j < n && !isspace((unsigned char)s[j]) && s[j] != '>')
++                    j++;
++                a.value = decodeText(s.substr(start, j - start), latin1, false);
++            }
++        }
++        if (!a.name.empty() && tag.attrs.size() < 32)
++            tag.attrs.push_back(std::move(a));
++        else if (a.name.empty() && j < n && s[j] != '>')
++            j++; // something odd: on
++    }
++}
++
++// where "</name" starts at or after i (case ignored), s.size() when it doesn't
++size_t findClose(const pstring &s, size_t i, const char *name)
++{
++    size_t len = strlen(name);
++    for (; i + 1 < s.size(); i++)
++        if (s[i] == '<' && s[i + 1] == '/' && startsWithNoCase(s, i + 2, name) &&
++            (i + 2 + len >= s.size() || !isalnum((unsigned char)s[i + 2 + len])))
++            return i;
++    return s.size();
++}
++
++constexpr uint16_t noLink = 0xffff;
++
++// the lines of a page, built a word at a time
++struct Builder {
++    Doc &d;
++    int cols;
++    pstring cur;      // the line being built
++    int curCols = 0;  // its characters
++    int startCols = 0; // its indent
++    bool heading = false;
++    bool ink = false;     // the line has something else than spaces
++    bool pending = false; // a space before the next word
++    uint16_t pendingLink = noLink;
++    int blanks = 1; // empty lines at the end (none at the top)
++    int indent = 0;
++    uint16_t lastLink = noLink; // of the character before
++    struct Cell {
++        char ch[5];
++        uint16_t link;
++    };
++    pvector<Cell> word;
++    int pre = 0;
++    int headingLevel = 0;
++
++    Builder(Doc &d, int cols) : d(d), cols(std::max(cols, 8)) { cur.assign(0, ' '); }
++
++    bool content(void) const { return ink; }
++
++    void pushLine(void)
++    {
++        // without spaces at the end (also no-break ones); a line of spaces is an empty one
++        if (!ink) {
++            cur.clear();
++            curCols = 0;
++        }
++        for (;;) {
++            if (!cur.empty() && cur.back() == ' ')
++                cur.pop_back();
++            else if (cur.size() >= 2 && cur.compare(cur.size() - 2, 2, "\xc2\xa0") == 0)
++                cur.resize(cur.size() - 2);
++            else
++                break;
++            curCols--;
++        }
++        // the links' spans end where the line does now
++        uint32_t line = d.lines.size();
++        while (!d.spans.empty() && d.spans.back().line == line && d.spans.back().col >= curCols)
++            d.spans.pop_back();
++        for (size_t k = d.spans.size(); k-- > 0 && d.spans[k].line == line;)
++            d.spans[k].end = std::min<uint16_t>(d.spans[k].end, curCols);
++        if (d.lines.empty() && curCols == 0) { // no empty lines at the top
++            startLine();
++            return;
++        }
++        Line l;
++        l.off = d.text.size();
++        l.len = (uint16_t)std::min<size_t>(cur.size(), 65535);
++        l.cols = (uint16_t)curCols;
++        l.kind = pre ? eLinePre : heading ? eLineHeading : eLineText;
++        d.text.append(cur, 0, l.len);
++        d.lines.push_back(l);
++        blanks = curCols == 0 ? blanks + 1 : 0;
++        startLine();
++    }
++
++    void startLine(void)
++    {
++        int in = std::min(indent, cols / 2);
++        cur.assign(in, ' ');
++        curCols = startCols = in;
++        ink = false;
++        heading = false;
++        lastLink = noLink;
++    }
++
++    // the indent changed: a line that has nothing yet takes the new one
++    void reindent(void)
++    {
++        if (!content())
++            startLine();
++    }
++
++    void putCell(const char *ch, uint16_t link)
++    {
++        uint32_t line = d.lines.size();
++        if (link != noLink) {
++            if (!d.spans.empty() && d.spans.back().line == line && d.spans.back().link == link && d.spans.back().end == curCols)
++                d.spans.back().end++;
++            else
++                d.spans.push_back(Span{line, (uint16_t)curCols, (uint16_t)(curCols + 1), link});
++        }
++        cur += ch;
++        curCols++;
++        if (strcmp(ch, " ") != 0 && strcmp(ch, "\xc2\xa0") != 0)
++            ink = true;
++        if (headingLevel)
++            heading = true;
++        lastLink = link;
++    }
++
++    void flushWord(void)
++    {
++        if (word.empty())
++            return;
++        int need = (int)word.size() + (pending && content() ? 1 : 0);
++        if (content() && curCols + need > cols)
++            pushLine();
++        else if (pending && content())
++            putCell(" ", pendingLink != noLink && pendingLink == word[0].link ? pendingLink : noLink);
++        pending = false;
++        for (const Cell &c : word) {
++            if (curCols >= cols)
++                pushLine();
++            putCell(c.ch, c.link);
++        }
++        word.clear();
++    }
++
++    void space(uint16_t link)
++    {
++        if (pre) {
++            putCell(" ", link);
++            return;
++        }
++        flushWord();
++        if (content()) {
++            pending = true;
++            pendingLink = lastLink == link ? link : noLink;
++        }
++    }
++
++    void add(uint32_t cp, uint16_t link)
++    {
++        if (pre) {
++            if (cp == '\n') {
++                pushLine();
++                return;
++            }
++            if (cp == '\r')
++                return;
++            if (cp == '\t') {
++                int to = ((curCols - startCols) / 8 + 1) * 8 + startCols;
++                while (curCols < to && curCols < cols)
++                    putCell(" ", link);
++                return;
++            }
++            char buf[8];
++            const char *g = glyphFor(cp, buf);
++            for (; *g;) {
++                int n = ((unsigned char)*g < 0x80) ? 1 : ((unsigned char)*g >= 0xf0) ? 4 : ((unsigned char)*g >= 0xe0) ? 3 : 2;
++                char ch[5] = {};
++                memcpy(ch, g, n);
++                g += n;
++                if (curCols >= cols)
++                    pushLine();
++                putCell(ch, link);
++            }
++            return;
++        }
++        if (cp == ' ' || cp == '\n' || cp == '\r' || cp == '\t' || cp == '\f') {
++            space(link);
++            return;
++        }
++        char buf[8];
++        const char *g = glyphFor(cp, buf);
++        while (*g) {
++            int n = ((unsigned char)*g < 0x80) ? 1 : ((unsigned char)*g >= 0xf0) ? 4 : ((unsigned char)*g >= 0xe0) ? 3 : 2;
++            Cell c = {};
++            memcpy(c.ch, g, n);
++            c.link = link;
++            g += n;
++            word.push_back(c);
++            if ((int)word.size() >= cols) // a word longer than a line
++                flushWord();
++        }
++    }
++
++    void addText(const char *s, uint16_t link)
++    {
++        pstring t(s);
++        for (size_t i = 0; i < t.size();)
++            add(nextChar(t, i, false), link);
++    }
++
++    // a line break: what there is goes to a line of its own
++    void lineBreak(void)
++    {
++        flushWord();
++        pending = false;
++        if (content())
++            pushLine();
++    }
++
++    // <br>: also an empty line
++    void br(void)
++    {
++        flushWord();
++        pending = false;
++        if (content() || blanks < 2)
++            pushLine();
++    }
++
++    // a paragraph: an empty line before what comes next
++    void paragraph(void)
++    {
++        lineBreak();
++        if (blanks == 0)
++            pushLine();
++    }
++
++    void finish(void)
++    {
++        lineBreak();
++        while (!d.lines.empty() && d.lines.back().cols == 0) {
++            d.text.resize(d.lines.back().off);
++            d.lines.pop_back();
++        }
++        while (!d.spans.empty() && d.spans.back().line >= d.lines.size())
++            d.spans.pop_back();
++    }
++};
++
++uint32_t addString(Doc &d, const pstring &s)
++{
++    uint32_t off = d.strings.size();
++    d.strings += s;
++    return off;
++}
++
++bool isBlock(const pstring &n)
++{
++    static const char *const blocks[] = {"div",    "section", "article",  "header", "footer", "nav",   "main",    "aside",
++                                         "form",   "fieldset", "center",  "details", "summary", "figure", "figcaption",
++                                         "address", "legend", "caption", "dir",     "menu",   "noscript", "label-block"};
++    for (const char *b : blocks)
++        if (n == b)
++            return true;
++    return false;
++}
++
++bool isParagraph(const pstring &n)
++{
++    static const char *const paras[] = {"p", "table", "blockquote", "pre", "dl", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6", "hr"};
++    for (const char *b : paras)
++        if (n == b)
++            return true;
++    return false;
++}
++
++bool latin1Charset(const pstring &cs)
++{
++    return cs == "iso-8859-1" || cs == "latin1" || cs == "windows-1252" || cs == "cp1252" || cs == "us-ascii" ||
++           cs == "iso-8859-15" || cs == "ascii";
++}
++
++const pstring *fieldValueOf(const pvector<FieldValue> *values, uint16_t link, uint8_t *checked)
++{
++    if (!values)
++        return nullptr;
++    for (const FieldValue &v : *values)
++        if (v.link == link) {
++            if (checked)
++                *checked = v.checked;
++            return &v.value;
++        }
++    return nullptr;
++}
++} // namespace
++
++// ---------- URLs
++
++pstring urlScheme(const pstring &url)
++{
++    size_t i = 0;
++    while (i < url.size() && (isalnum((unsigned char)url[i]) || url[i] == '+' || url[i] == '-' || url[i] == '.'))
++        i++;
++    if (i == 0 || i >= url.size() || url[i] != ':' || !isalpha((unsigned char)url[0]))
++        return pstring();
++    return lowered(url.substr(0, i));
++}
++
++pstring urlWithoutFragment(const pstring &url)
++{
++    size_t h = url.find('#');
++    return h == pstring::npos ? url : url.substr(0, h);
++}
++
++pstring urlFragment(const pstring &url)
++{
++    size_t h = url.find('#');
++    return h == pstring::npos ? pstring() : url.substr(h + 1);
++}
++
++namespace
++{
++// "/a/b/../c/./d" -> "/a/c/d"
++pstring removeDots(const pstring &path)
++{
++    pvector<pstring> parts;
++    size_t i = 0;
++    bool absolute = !path.empty() && path[0] == '/';
++    if (absolute)
++        i = 1;
++    bool trailing = false;
++    while (i <= path.size()) {
++        size_t j = path.find('/', i);
++        if (j == pstring::npos)
++            j = path.size();
++        pstring seg = path.substr(i, j - i);
++        trailing = false;
++        if (seg == "..") {
++            if (!parts.empty())
++                parts.pop_back();
++            trailing = true;
++        } else if (seg == ".") {
++            trailing = true;
++        } else {
++            parts.push_back(seg);
++        }
++        i = j + 1;
++    }
++    pstring out = absolute ? "/" : "";
++    for (size_t k = 0; k < parts.size(); k++) {
++        if (k)
++            out += '/';
++        out += parts[k];
++    }
++    if (trailing && (out.empty() || out.back() != '/'))
++        out += '/';
++    return out;
++}
++} // namespace
++
++pstring resolveUrl(const pstring &base, const pstring &hrefIn)
++{
++    pstring href;
++    for (char c : trimmed(hrefIn))
++        if (c != '\n' && c != '\r' && c != '\t')
++            href += c;
++    if (href.empty())
++        return urlWithoutFragment(base);
++    if (!urlScheme(href).empty())
++        return href;
++    pstring scheme = urlScheme(base);
++    if (scheme.empty())
++        return href;
++    size_t afterScheme = scheme.size() + 1;
++    if (href.size() >= 2 && href[0] == '/' && href[1] == '/')
++        return scheme + ":" + href;
++    // the base's authority, path and query
++    size_t pathStart = afterScheme;
++    if (base.compare(afterScheme, 2, "//") == 0) {
++        pathStart = base.find_first_of("/?#", afterScheme + 2);
++        if (pathStart == pstring::npos)
++            pathStart = base.size();
++    }
++    pstring origin = base.substr(0, pathStart);
++    pstring rest = urlWithoutFragment(base.substr(pathStart));
++    size_t q = rest.find('?');
++    pstring path = q == pstring::npos ? rest : rest.substr(0, q);
++    if (href[0] == '#')
++        return urlWithoutFragment(base) + href;
++    if (href[0] == '?')
++        return origin + (path.empty() ? "/" : path) + href;
++    size_t hq = href.find_first_of("?#");
++    pstring hpath = hq == pstring::npos ? href : href.substr(0, hq);
++    pstring tail = hq == pstring::npos ? pstring() : href.substr(hq);
++    if (href[0] == '/')
++        return origin + removeDots(hpath) + tail;
++    size_t slash = path.rfind('/');
++    pstring dir = slash == pstring::npos ? pstring("/") : path.substr(0, slash + 1);
++    return origin + removeDots(dir + hpath) + tail;
++}
++
++void formEncode(pstring &out, const pstring &s)
++{
++    static const char hex[] = "0123456789ABCDEF";
++    for (unsigned char c : s) {
++        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '*')
++            out += (char)c;
++        else if (c == ' ')
++            out += '+';
++        else if (c == '\n') {
++            out += "%0D%0A";
++        } else if (c != '\r') {
++            out += '%';
++            out += hex[c >> 4];
++            out += hex[c & 15];
++        }
++    }
++}
++
++pstring urlForRequest(const pstring &url)
++{
++    static const char hex[] = "0123456789ABCDEF";
++    pstring out;
++    for (unsigned char c : urlWithoutFragment(url)) {
++        if (c <= 0x20 || c >= 0x7f || c == '"' || c == '<' || c == '>' || c == '`' || c == '{' || c == '}' || c == '|' ||
++            c == '\\' || c == '^') {
++            out += '%';
++            out += hex[c >> 4];
++            out += hex[c & 15];
++        } else {
++            out += (char)c;
++        }
++    }
++    return out;
++}
++
++bool splitUrl(const pstring &url, bool &https, pstring &host, int &port, pstring &path)
++{
++    pstring scheme = urlScheme(url);
++    if (scheme != "http" && scheme != "https")
++        return false;
++    https = scheme == "https";
++    size_t a = scheme.size() + 1;
++    if (url.compare(a, 2, "//") != 0)
++        return false;
++    a += 2;
++    size_t end = url.find_first_of("/?#", a);
++    if (end == pstring::npos)
++        end = url.size();
++    pstring auth = url.substr(a, end - a);
++    size_t at = auth.rfind('@');
++    if (at != pstring::npos)
++        auth = auth.substr(at + 1);
++    port = https ? 443 : 80;
++    size_t colon = auth.rfind(':');
++    size_t bracket = auth.rfind(']');
++    if (colon != pstring::npos && (bracket == pstring::npos || colon > bracket)) {
++        port = atoi(auth.c_str() + colon + 1);
++        auth = auth.substr(0, colon);
++    }
++    if (!auth.empty() && auth[0] == '[' && auth.back() == ']')
++        auth = auth.substr(1, auth.size() - 2);
++    host = lowered(auth);
++    path = urlForRequest(url.substr(end));
++    if (path.empty() || path[0] != '/')
++        path = "/" + path;
++    return !host.empty() && port > 0 && port < 65536;
++}
++
++// ---------- HTTP
++
++void HttpResponse::add(const char *data, size_t len)
++{
++    size_t room = maxBody - body.size();
++    if (len > room) {
++        body.append(data, room);
++        cut = true;
++        stage = eDone;
++        return;
++    }
++    body.append(data, len);
++}
++
++bool HttpResponse::header(void)
++{
++    // the status line, then the fields
++    size_t eol = head.find('\n');
++    pstring first = trimmed(head.substr(0, eol));
++    if (!startsWithNoCase(first, 0, "http/"))
++        return false;
++    size_t sp = first.find(' ');
++    if (sp == pstring::npos)
++        return false;
++    status = atoi(first.c_str() + sp + 1);
++    if (status < 100 || status > 999)
++        return false;
++    length = -1;
++    chunked = false;
++    size_t i = eol == pstring::npos ? head.size() : eol + 1;
++    while (i < head.size()) {
++        size_t e = head.find('\n', i);
++        if (e == pstring::npos)
++            e = head.size();
++        pstring l = trimmed(head.substr(i, e - i));
++        i = e + 1;
++        size_t c = l.find(':');
++        if (c == pstring::npos)
++            continue;
++        pstring name = lowered(trimmed(l.substr(0, c)));
++        pstring value = trimmed(l.substr(c + 1));
++        if (name == "location")
++            location = value;
++        else if (name == "content-type")
++            contentType = value;
++        else if (name == "content-length")
++            length = atoll(value.c_str());
++        else if (name == "transfer-encoding" && lowered(value).find("chunked") != pstring::npos)
++            chunked = true;
++    }
++    return true;
++}
++
++bool HttpResponse::feed(const char *data, size_t len)
++{
++    size_t i = 0;
++    while (i < len && stage != eDone) {
++        if (stage == eHead) {
++            head.append(data + i, 1);
++            i++;
++            size_t n = head.size();
++            bool end = (n >= 4 && head.compare(n - 4, 4, "\r\n\r\n") == 0) || (n >= 2 && head.compare(n - 2, 2, "\n\n") == 0);
++            if (n > 32768)
++                return false;
++            if (!end)
++                continue;
++            if (!header())
++                return false;
++            head.clear();
++            if (status >= 100 && status < 200)
++                continue; // 100 Continue: the real answer comes after it
++            stage = chunked ? eChunkSize : eBody;
++            if (status == 204 || status == 304 || (!chunked && length == 0))
++                stage = eDone;
++        } else if (stage == eBody) {
++            size_t take = len - i;
++            if (length >= 0)
++                take = std::min<size_t>(take, (size_t)(length - (long long)body.size()));
++            add(data + i, take);
++            i += take;
++            if (stage != eDone && length >= 0 && (long long)body.size() >= length)
++                stage = eDone;
++        } else if (stage == eChunkSize || stage == eChunkEnd || stage == eTrailer) {
++            char c = data[i++];
++            if (c != '\n') {
++                if (line.size() > 1024)
++                    return false;
++                line += c;
++                continue;
++            }
++            pstring l = trimmed(line);
++            line.clear();
++            if (stage == eChunkEnd) {
++                stage = eChunkSize; // the CRLF after a chunk's data
++                if (!l.empty())
++                    return false;
++            } else if (stage == eChunkSize) {
++                if (l.empty())
++                    continue;
++                chunkLeft = strtoull(l.c_str(), nullptr, 16);
++                stage = chunkLeft ? eChunkData : eTrailer;
++            } else if (l.empty()) {
++                stage = eDone;
++            }
++        } else if (stage == eChunkData) {
++            size_t take = std::min<unsigned long long>(len - i, chunkLeft);
++            add(data + i, take);
++            i += take;
++            chunkLeft -= take;
++            if (stage != eDone && chunkLeft == 0)
++                stage = eChunkEnd;
++        }
++    }
++    return true;
++}
++
++void HttpResponse::closed(void)
++{
++    if (stage == eBody && length < 0)
++        stage = eDone;
++    else if (stage != eDone && stage != eHead) {
++        cut = true; // the connection broke off
++        stage = eDone;
++    }
++}
++
++// ---------- the page
++
++void Doc::clear(void)
++{
++    title.clear();
++    text.clear();
++    strings.clear();
++    lines.clear();
++    spans.clear();
++    links.clear();
++    forms.clear();
++    anchors.clear();
++    base.clear();
++}
++
++int Doc::anchorLine(const pstring &name) const
++{
++    for (const Anchor &a : anchors)
++        if (a.nameLen == name.size() && strings.compare(a.nameOff, a.nameLen, name) == 0)
++            return a.line;
++    return -1;
++}
++
++pstring pageCharset(const pstring &body, const pstring &contentType)
++{
++    auto after = [](const pstring &s, size_t at) {
++        size_t i = at;
++        while (i < s.size() && (s[i] == '"' || s[i] == '\'' || s[i] == ' '))
++            i++;
++        size_t j = i;
++        while (j < s.size() && (isalnum((unsigned char)s[j]) || s[j] == '-' || s[j] == '_'))
++            j++;
++        return lowered(s.substr(i, j - i));
++    };
++    pstring ct = lowered(contentType);
++    size_t c = ct.find("charset=");
++    if (c != pstring::npos)
++        return after(ct, c + 8);
++    pstring start = lowered(body.substr(0, 2048));
++    c = start.find("charset=");
++    if (c != pstring::npos && start.rfind("<meta", c) != pstring::npos)
++        return after(start, c + 8);
++    return pstring();
++}
++
++void render(const pstring &body, const pstring &contentType, bool html, const pstring &baseUrl, int cols, Doc &d,
++            const pvector<FieldValue> *values)
++{
++    d.clear();
++    d.base = baseUrl;
++    bool latin1 = latin1Charset(pageCharset(body, contentType));
++    Builder b(d, cols);
++    if (!html) {
++        b.pre = 1;
++        for (size_t i = 0; i < body.size();)
++            b.add(nextChar(body, i, latin1), noLink);
++        b.finish();
++        return;
++    }
++
++    uint16_t link = noLink;      // the link we're in
++    bool linkShown = false;      // it showed something
++    int form = -1;               // the form we're in
++    struct List {
++        bool ordered;
++        int n;
++    };
++    pvector<List> lists;
++    pvector<int> indents; // the indent before each element that indents
++    bool inHead = false, inTable = false, inSelect = false;
++    int cellInRow = 0;
++    int buttonField = -1; // a <button> we're in (its text is its label)
++    Tag tag;
++
++    auto addLink = [&](uint8_t field, const pstring &name, const pstring &value, uint8_t checked) -> uint16_t {
++        if (d.links.size() >= noLink - 1)
++            return noLink;
++        Link l = {};
++        l.urlOff = addString(d, name);
++        l.urlLen = name.size();
++        l.valOff = addString(d, value);
++        l.valLen = value.size();
++        l.line = d.lines.size();
++        l.field = field;
++        l.form = form < 0 ? noLink : (uint16_t)form;
++        l.checked = checked;
++        d.links.push_back(l);
++        return d.links.size() - 1;
++    };
++    auto anchor = [&](const pstring &name) {
++        if (name.empty() || d.anchors.size() > 4000)
++            return;
++        Anchor a;
++        a.nameOff = addString(d, name);
++        a.nameLen = name.size();
++        a.line = d.lines.size();
++        d.anchors.push_back(a);
++    };
++    auto pushIndent = [&](int by) {
++        indents.push_back(b.indent);
++        b.indent += by;
++        b.reindent();
++    };
++    auto popIndent = [&]() {
++        if (!indents.empty()) {
++            b.indent = indents.back();
++            indents.pop_back();
++        }
++    };
++    // a field's look: [text___], [*****], [x], (*), [ Search ]
++    auto showField = [&](uint16_t idx) {
++        if (idx == noLink)
++            return;
++        Link &l = d.links[idx];
++        uint8_t checked = l.checked;
++        const pstring *over = fieldValueOf(values, idx, &checked);
++        pstring value = over && l.field != eFieldSelect ? *over : d.value(l); // a select keeps its options
++        pstring look;
++        int width = std::max(6, std::min(20, b.cols - b.indent - 4));
++        if (l.field == eFieldText || l.field == eFieldPassword || l.field == eFieldTextarea) {
++            pstring shown;
++            size_t chars = 0;
++            for (size_t i = 0; i < value.size() && (int)chars < width;) {
++                uint32_t cp = nextChar(value, i, false);
++                if (cp == '\n')
++                    cp = ' ';
++                if (l.field == eFieldPassword)
++                    cp = '*';
++                putUtf8(shown, cp);
++                chars++;
++            }
++            look = "[" + shown;
++            for (int k = chars; k < width; k++)
++                look += '_';
++            look += "]";
++        } else if (l.field == eFieldCheck) {
++            look = checked ? "[X]" : "[ ]";
++        } else if (l.field == eFieldRadio) {
++            look = checked ? "(*)" : "( )";
++        } else if (l.field == eFieldSelect) {
++            // the options: "value\tlabel\n" each
++            pstring label;
++            size_t i = 0;
++            for (int k = 0; i < value.size(); k++) {
++                size_t e = value.find('\n', i);
++                if (e == pstring::npos)
++                    e = value.size();
++                if (k == checked) {
++                    size_t t = value.find('\t', i);
++                    label = t != pstring::npos && t < e ? value.substr(t + 1, e - t - 1) : value.substr(i, e - i);
++                    break;
++                }
++                i = e + 1;
++            }
++            look = "[" + label + " v]";
++        } else if (l.field == eFieldSubmit) {
++            look = "[" + (value.empty() ? pstring("Submit") : value) + "]";
++        }
++        b.flushWord();
++        if (b.pending)
++            b.space(noLink);
++        l.line = d.lines.size();
++        b.add(' ', noLink);
++        for (size_t i = 0; i < look.size();) {
++            uint32_t cp = nextChar(look, i, false);
++            b.add(cp == ' ' ? 0xa0 : cp, idx);
++        }
++        b.space(noLink);
++    };
++
++    size_t n = body.size();
++    for (size_t i = 0; i < n;) {
++        char c = body[i];
++        if (c == '<') {
++            if (body.compare(i, 4, "<!--") == 0) {
++                size_t e = body.find("-->", i + 4);
++                i = e == pstring::npos ? n : e + 3;
++                continue;
++            }
++            if (i + 1 < n && (body[i + 1] == '!' || body[i + 1] == '?')) {
++                size_t e = body.find('>', i);
++                i = e == pstring::npos ? n : e + 1;
++                continue;
++            }
++            size_t at = i;
++            if (!parseTag(body, i, tag, latin1)) {
++                i = at + 1;
++                if (!inHead)
++                    b.add('<', link);
++                continue;
++            }
++            const pstring &name = tag.name;
++            if (!tag.closing) {
++                const pstring *id = tag.get("id");
++                if (id)
++                    anchor(*id);
++            }
++            // the ones whose content is text of their own
++            if (!tag.closing && (name == "script" || name == "style" || name == "svg" || name == "template" || name == "iframe" ||
++                                 name == "object" || name == "math" || name == "noembed" || name == "canvas" || name == "video" ||
++                                 name == "audio")) {
++                size_t e = findClose(body, i, name.c_str());
++                size_t gt = e < n ? body.find('>', e) : pstring::npos;
++                i = gt == pstring::npos ? n : gt + 1;
++                continue;
++            }
++            if (!tag.closing && (name == "title" || name == "textarea" || name == "option")) {
++                size_t e = findClose(body, i, name.c_str());
++                if (name == "option") {
++                    // up to the next option or the end of the select as well
++                    size_t o = i;
++                    for (; o < e; o++)
++                        if (body[o] == '<' && (startsWithNoCase(body, o + 1, "option") || startsWithNoCase(body, o + 1, "/select") ||
++                                               startsWithNoCase(body, o + 1, "optgroup") || startsWithNoCase(body, o + 1, "/optgroup")))
++                            break;
++                    e = o;
++                }
++                pstring raw = body.substr(i, e - i);
++                pstring text = decodeText(raw, latin1, name != "textarea");
++                if (name == "title") {
++                    if (d.title.empty())
++                        d.title = text;
++                } else if (name == "textarea") {
++                    const pstring *nm = tag.get("name");
++                    uint16_t idx = addLink(eFieldTextarea, nm ? *nm : pstring(), text, 0);
++                    showField(idx);
++                } else if (inSelect && !d.links.empty() && d.links.back().field == eFieldSelect) {
++                    // an option of the select being read: "value\tlabel\n"
++                    Link &l = d.links.back();
++                    const pstring *v = tag.get("value");
++                    pstring opt = (v ? *v : text) + "\t" + text + "\n";
++                    // the options are the last string
++                    if (l.valOff + l.valLen == d.strings.size()) {
++                        if (tag.has("selected"))
++                            l.checked = (uint8_t)std::min<size_t>(255, std::count(d.strings.begin() + l.valOff, d.strings.end(), '\n'));
++                        d.strings += opt;
++                        l.valLen += opt.size();
++                    }
++                }
++                i = e;
++                if (name != "option") {
++                    size_t gt = e < n ? body.find('>', e) : pstring::npos;
++                    i = gt == pstring::npos ? n : gt + 1;
++                }
++                continue;
++            }
++            if (name == "head") {
++                inHead = !tag.closing;
++                continue;
++            }
++            if (name == "body") {
++                inHead = false;
++                continue;
++            }
++            if (name == "base" && !tag.closing) {
++                const pstring *h = tag.get("href");
++                if (h)
++                    d.base = resolveUrl(baseUrl, *h);
++                continue;
++            }
++            if (inHead && (name == "meta" || name == "link"))
++                continue;
++            if (name == "br") {
++                b.br();
++                continue;
++            }
++            if (name == "a") {
++                if (tag.closing) {
++                    if (link != noLink && !linkShown)
++                        b.addText("[link]", link);
++                    link = noLink;
++                    continue;
++                }
++                const pstring *nm = tag.get("name");
++                if (nm)
++                    anchor(*nm);
++                const pstring *href = tag.get("href");
++                link = noLink;
++                if (href && !href->empty() && urlScheme(*href) != "javascript") {
++                    pstring url = resolveUrl(d.base, *href);
++                    int keepForm = form; // links aren't fields
++                    form = -1;
++                    link = addLink(eFieldNone, url, pstring(), 0);
++                    form = keepForm;
++                    linkShown = false;
++                    if (b.pending)
++                        b.space(noLink);
++                }
++                continue;
++            }
++            if (name == "img" && !tag.closing) {
++                const pstring *alt = tag.get("alt");
++                pstring a = alt ? trimmed(*alt) : pstring();
++                if (!a.empty()) {
++                    pstring t = "[" + a + "]";
++                    for (size_t k = 0; k < t.size();)
++                        b.add(nextChar(t, k, false), link);
++                    if (link != noLink)
++                        linkShown = true;
++                }
++                continue;
++            }
++            if (name == "form") {
++                b.lineBreak();
++                if (tag.closing) {
++                    form = -1;
++                } else if (d.forms.size() < noLink - 1) {
++                    const pstring *action = tag.get("action");
++                    const pstring *method = tag.get("method");
++                    pstring url = resolveUrl(d.base, action ? *action : pstring());
++                    Form f;
++                    f.actionOff = addString(d, url);
++                    f.actionLen = url.size();
++                    f.post = method && lowered(*method) == "post";
++                    d.forms.push_back(f);
++                    form = d.forms.size() - 1;
++                }
++                continue;
++            }
++            if (name == "input" && !tag.closing) {
++                const pstring *t = tag.get("type");
++                pstring type = t ? lowered(*t) : pstring("text");
++                const pstring *nm = tag.get("name");
++                const pstring *v = tag.get("value");
++                pstring nameS = nm ? *nm : pstring(), value = v ? *v : pstring();
++                uint8_t field = eFieldText;
++                if (type == "hidden")
++                    field = eFieldHidden;
++                else if (type == "password")
++                    field = eFieldPassword;
++                else if (type == "submit" || type == "image" || type == "button")
++                    field = eFieldSubmit;
++                else if (type == "checkbox")
++                    field = eFieldCheck;
++                else if (type == "radio")
++                    field = eFieldRadio;
++                else if (type == "reset" || type == "file")
++                    continue;
++                if (field == eFieldSubmit && type == "image" && value.empty()) {
++                    const pstring *alt = tag.get("alt");
++                    value = alt ? *alt : pstring("Submit");
++                }
++                if (field == eFieldSubmit && type == "button")
++                    continue; // does something only with scripts
++                if ((field == eFieldCheck || field == eFieldRadio) && !v)
++                    value = "on";
++                uint16_t idx = addLink(field, nameS, value, tag.has("checked") ? 1 : 0);
++                if (field != eFieldHidden)
++                    showField(idx);
++                continue;
++            }
++            if (name == "button") {
++                if (!tag.closing) {
++                    const pstring *t = tag.get("type");
++                    if (t && lowered(*t) != "submit") {
++                        buttonField = -1;
++                        continue;
++                    }
++                    const pstring *nm = tag.get("name");
++                    const pstring *v = tag.get("value");
++                    uint16_t idx = addLink(eFieldSubmit, nm ? *nm : pstring(), v ? *v : pstring(), 0);
++                    buttonField = idx == noLink ? -1 : idx;
++                    if (buttonField >= 0) {
++                        b.flushWord();
++                        if (b.pending)
++                            b.space(noLink);
++                        d.links[idx].line = d.lines.size();
++                        b.add('[', idx);
++                        link = idx;
++                        linkShown = true;
++                    }
++                } else if (buttonField >= 0) {
++                    b.add(']', (uint16_t)buttonField);
++                    b.space(noLink);
++                    link = noLink;
++                    buttonField = -1;
++                }
++                continue;
++            }
++            if (name == "select") {
++                if (!tag.closing) {
++                    const pstring *nm = tag.get("name");
++                    // the options come as the last string of the strings, see option
++                    inSelect = addLink(eFieldSelect, nm ? *nm : pstring(), pstring(), 0) != noLink;
++                } else if (inSelect) {
++                    inSelect = false;
++                    showField(d.links.size() - 1);
++                }
++                continue;
++            }
++            if (name == "optgroup")
++                continue;
++            if (name == "q") {
++                b.add('"', link);
++                continue;
++            }
++            // the layout
++            if (name == "li") {
++                if (tag.closing) {
++                    b.lineBreak();
++                    continue;
++                }
++                b.lineBreak();
++                if (lists.empty())
++                    lists.push_back(List{false, 0});
++                List &l = lists.back();
++                pstring marker;
++                if (l.ordered) {
++                    char num[12];
++                    snprintf(num, sizeof(num), "%d.", ++l.n);
++                    marker = num;
++                } else {
++                    marker = "\xe2\x80\xa2"; // bullet
++                }
++                // the marker in front of the indent
++                int markerCols = l.ordered ? marker.size() : 1;
++                int in = std::max(0, b.startCols - markerCols - 1);
++                b.cur.assign(in, ' ');
++                b.curCols = in;
++                b.addText(marker.c_str(), noLink);
++                b.flushWord();
++                b.cur += ' ';
++                b.curCols++;
++                b.startCols = b.curCols;
++                continue;
++            }
++            if (name == "ul" || name == "ol" || name == "menu" || name == "dir") {
++                if (!tag.closing) {
++                    b.lineBreak();
++                    if (lists.empty())
++                        b.paragraph();
++                    List l{name == "ol", 0};
++                    const pstring *start = tag.get("start");
++                    if (start)
++                        l.n = atoi(start->c_str()) - 1;
++                    lists.push_back(l);
++                    pushIndent(lists.size() == 1 ? 2 : 3);
++                } else {
++                    if (!lists.empty())
++                        lists.pop_back();
++                    b.lineBreak();
++                    popIndent();
++                    b.reindent();
++                    if (lists.empty())
++                        b.paragraph();
++                }
++                continue;
++            }
++            if (name == "dd") {
++                b.lineBreak();
++                if (!tag.closing)
++                    pushIndent(3);
++                else {
++                    popIndent();
++                    b.reindent();
++                }
++                continue;
++            }
++            if (name == "dt") {
++                b.lineBreak();
++                continue;
++            }
++            if (name == "blockquote") {
++                b.paragraph();
++                if (!tag.closing)
++                    pushIndent(2);
++                else {
++                    popIndent();
++                    b.reindent();
++                }
++                continue;
++            }
++            if (name == "pre" || name == "xmp" || name == "listing" || name == "plaintext") {
++                b.paragraph();
++                if (!tag.closing) {
++                    b.pre++;
++                    // a newline right after <pre> doesn't count
++                    if (i < n && body[i] == '\r')
++                        i++;
++                    if (i < n && body[i] == '\n')
++                        i++;
++                } else if (b.pre) {
++                    b.pre--;
++                }
++                continue;
++            }
++            if (name.size() == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6') {
++                b.paragraph();
++                b.headingLevel = tag.closing ? 0 : name[1] - '0';
++                continue;
++            }
++            if (name == "hr") {
++                b.paragraph();
++                int w = b.cols - b.startCols;
++                for (int k = 0; k < w; k++)
++                    b.putCell("-", noLink);
++                b.lineBreak();
++                b.paragraph();
++                continue;
++            }
++            if (name == "table") {
++                b.paragraph();
++                inTable = !tag.closing;
++                continue;
++            }
++            if (name == "tr") {
++                b.lineBreak();
++                cellInRow = 0;
++                continue;
++            }
++            if (name == "td" || name == "th") {
++                if (!tag.closing) {
++                    b.space(noLink); // cells apart, also those of tables in tables
++                    if (cellInRow++ && b.content()) {
++                        b.flushWord();
++                        b.add(' ', noLink);
++                        b.add(0xa0, noLink);
++                        b.space(noLink);
++                    }
++                }
++                continue;
++            }
++            if (name == "caption") {
++                b.lineBreak();
++                continue;
++            }
++            if (isParagraph(name)) {
++                b.paragraph();
++                continue;
++            }
++            if (isBlock(name)) {
++                b.lineBreak();
++                continue;
++            }
++            continue; // the rest only styles the text
++        }
++        // text
++        if (inHead) {
++            i++;
++            continue;
++        }
++        uint32_t cp;
++        if (c == '&' && entityAt(body, i, cp)) {
++        } else {
++            cp = nextChar(body, i, latin1);
++        }
++        if (link != noLink && cp > ' ' && cp != 0xa0)
++            linkShown = true;
++        b.add(cp, link);
++    }
++    (void)inTable;
++    b.finish();
++    // every link's line: the first one with a span of it
++    for (const Span &s : d.spans)
++        if (s.link < d.links.size() && d.links[s.link].line > s.line)
++            d.links[s.link].line = s.line;
++    for (Link &l : d.links)
++        if (l.line >= d.lines.size() && !d.lines.empty())
++            l.line = d.lines.size() - 1;
++    for (Anchor &a : d.anchors)
++        if (a.line >= d.lines.size() && !d.lines.empty())
++            a.line = d.lines.size() - 1;
++}
++
++pstring formData(const Doc &doc, uint16_t form, int submit, const pvector<FieldValue> &values)
++{
++    pstring out;
++    for (size_t k = 0; k < doc.links.size(); k++) {
++        const Link &l = doc.links[k];
++        if (l.field == eFieldNone || l.form != form || l.urlLen == 0)
++            continue;
++        uint8_t checked = l.checked;
++        const pstring *over = fieldValueOf(&values, k, &checked);
++        pstring value = over && l.field != eFieldSelect ? *over : doc.value(l);
++        if ((l.field == eFieldCheck || l.field == eFieldRadio) && !checked)
++            continue;
++        if (l.field == eFieldSubmit && (int)k != submit)
++            continue;
++        if (l.field == eFieldSelect) {
++            // the chosen option's value
++            pstring all = value;
++            value.clear();
++            size_t i = 0;
++            for (int o = 0; i < all.size(); o++) {
++                size_t e = all.find('\n', i);
++                if (e == pstring::npos)
++                    e = all.size();
++                if (o == checked) {
++                    size_t t = all.find('\t', i);
++                    value = all.substr(i, (t != pstring::npos && t < e ? t : e) - i);
++                    break;
++                }
++                i = e + 1;
++            }
++        }
++        if (!out.empty())
++            out += '&';
++        formEncode(out, doc.get(l.urlOff, l.urlLen));
++        out += '=';
++        formEncode(out, value);
++    }
++    return out;
++}
++} // namespace web
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+index 93c758ef48507d50c6ced41de865123f9b6851f2..115e8920eed63056e64857c1f4573ccee235f1ac 100644
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -33,6 +33,7 @@
+ #include "lvgl_private.h"
+ #include "comms/BtShare.h"
+ #include "comms/UsbSdMsc.h"
++#include "comms/WebBrowser.h"
+ #include "comms/WuiServer.h"
+ #include "storage/IStorage.h"
+ #include "storage/MapStorage.h"
+@@ -269,7 +270,8 @@ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+     if (btKeyboardKey(key) || TFTView_320x240::lockKey(indev, key) || TFTView_320x240::mapKey(indev, key) ||
+         TFTView_320x240::lovedOnesKey(indev, key) ||
+         TFTView_320x240::notesKey(indev, key) || TFTView_320x240::usbCopyKey(indev, key) ||
+-        TFTView_320x240::wuiKey(indev, key) || TFTView_320x240::btFilesKey(indev, key))
++        TFTView_320x240::wuiKey(indev, key) || TFTView_320x240::btFilesKey(indev, key) ||
++        TFTView_320x240::browserKey(indev, key))
+         return 0; // used up
+     bool slide = key == 'a' || key == 'A' || key == 'd' || key == 'D';
+     bool up = key == 'w' || key == 'W' || key == 'k' || key == 'K';
+@@ -327,6 +329,7 @@ static void encoderRead(lv_indev_t *indev, lv_indev_data_t *data)
+     TFTView_320x240::notesEncoder(indev, data);
+     TFTView_320x240::usbCopyEncoder(indev, data);
+     TFTView_320x240::wuiEncoder(indev, data);
++    TFTView_320x240::browserEncoder(indev, data);
+     TFTView_320x240::btFilesEncoder(indev, data);
+     // the key held down, kept on every read (also when the focus isn't on a board), so a key counts once when
+     // it goes down: the driver reports the press on every read while it's held (every 33 ms), and each of
+@@ -32882,6 +32885,1340 @@ static void createTangramTile(void)
+ 
+ #undef tn
+ 
++// "Browser": a small text browser in the way of Lynx. Pages are text in the Notes font (45 x 17 characters):
++// the title on top, the page, and a status line at the bottom (the selected link's address, or what's being
++// loaded, or the line being typed). The trackball (and W / S) goes from link to link, Enter or the trackball to
++// the right follows one, Backspace or the trackball to the left goes back; forms work (text, check boxes,
++// radio buttons, selects, GET and POST), so search engines do. HTTP and HTTPS (with the CA certificates the
++// firmware has), fetched by a worker in the background (see comms/WebBrowser.h); all a page takes is in PSRAM
++// and only while the browser is open. On the T-Deck it needs WiFi of its own (unless the firmware's WiFi is on
++// already), which doesn't fit into the internal RAM next to Bluetooth: like the WUI, Bluetooth goes off first and
++// closing the browser restarts the T-Deck. The WiFi network and its password are kept in /prefs/uibrowser.dat
++static const char *browserPrefsFile = "/prefs/uibrowser.dat";
++constexpr const char *browserHomeUrl = "about:home";
++
++enum BrowserStage { eBrAsk, eBrBluetoothOff, eBrWifi, eBrOn };
++enum BrowserInput { eBrInNone, eBrInUrl, eBrInField, eBrInFind, eBrInPassword };
++
++struct BrowserVisit {
++    web::pstring url;
++    uint32_t top;
++    int sel;
++};
++
++struct BrowserCell {
++    char ch[5];
++    uint32_t fg, bg;
++};
++
++static struct {
++    lv_obj_t *button, *panel;
++    lv_timer_t *timer;
++    int cols, rows, ox, oy;
++    BrowserStage stage;
++    bool shared;     // on WiFi that was there already (the firmware's, the computer's): no restart
++    bool restarting; // closed, waiting for the restart
++    // the page
++    web::Doc doc;
++    web::pstring body, type, url;
++    bool html;
++    web::pvector<web::FieldValue> values;
++    web::pvector<uint16_t> order; // the links that are on the screen somewhere, in the order of the page
++    web::pvector<BrowserVisit> history;
++    uint32_t top;
++    int sel; // in doc.links, -1 for none
++    // what's loading: the page to go to when it's there
++    bool loading, push;
++    web::pstring loadUrl, loadPost;
++    bool queued; // a new one waits until the stopped one has ended
++    web::pstring queuedUrl, queuedPost;
++    bool queuedPush;
++    uint32_t restoreTop;
++    int restoreSel;
++    std::string progressShown;
++    // the line being typed
++    BrowserInput input;
++    web::pstring typed, prompt;
++    int field;                 // the field being typed into
++    std::string wifiNet;       // the network the password is for
++    web::pstring find;         // the last search in the page
++    std::string status;        // a message on the status line, until the next key
++    // WiFi
++    std::string savedSsid, savedPsk;
++    std::vector<web::Network> nets;
++    bool autoJoin; // join the saved network when the scan finds it
++    web::WifiState lastWifi;
++    web::pvector<BrowserCell> grid;
++} br;
++
++static void loadBrowserPrefs(void)
++{
++    br.savedSsid.clear();
++    br.savedPsk.clear();
++    File file = fileSystem.open(browserPrefsFile, "r");
++    if (!file)
++        return;
++    char buf[200] = {};
++    file.read((uint8_t *)buf, sizeof(buf) - 1);
++    file.close();
++    char *nl = strchr(buf, '\n');
++    if (!nl)
++        return;
++    *nl = 0;
++    char *psk = nl + 1;
++    char *end = strchr(psk, '\n');
++    if (end)
++        *end = 0;
++    br.savedSsid = buf;
++    br.savedPsk = psk;
++}
++
++static void saveBrowserPrefs(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(browserPrefsFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", browserPrefsFile);
++        return;
++    }
++    std::string text = br.savedSsid + "\n" + br.savedPsk + "\n";
++    file.write((const uint8_t *)text.data(), text.size());
++    file.close();
++}
++
++static bool browserOpen(void)
++{
++    return br.panel && !lv_obj_is_hidden(br.panel);
++}
++
++// there's a network to browse on
++static bool brOnline(void)
++{
++    return br.stage == eBrOn || br.shared || !web::wifiIp().empty();
++}
++
++static int brContentRows(void)
++{
++    return std::max(1, br.rows - 2);
++}
++
++static void brRedraw(void)
++{
++    if (br.panel)
++        lv_obj_invalidate(br.panel);
++}
++
++static web::pstring brEscape(const std::string &s)
++{
++    web::pstring out;
++    for (char c : s) {
++        if (c == '<')
++            out += "&lt;";
++        else if (c == '>')
++            out += "&gt;";
++        else if (c == '&')
++            out += "&amp;";
++        else if (c == '"')
++            out += "&quot;";
++        else
++            out += c;
++    }
++    return out;
++}
++
++static void brAppendUtf8(web::pstring &s, uint32_t cp)
++{
++    char buf[5] = {};
++    if (cp < 0x80) {
++        buf[0] = (char)cp;
++    } else if (cp < 0x800) {
++        buf[0] = (char)(0xc0 | (cp >> 6));
++        buf[1] = (char)(0x80 | (cp & 0x3f));
++    } else {
++        buf[0] = (char)(0xe0 | ((cp >> 12) & 0x0f));
++        buf[1] = (char)(0x80 | ((cp >> 6) & 0x3f));
++        buf[2] = (char)(0x80 | (cp & 0x3f));
++    }
++    s += buf;
++}
++
++static void brPopUtf8(web::pstring &s)
++{
++    while (!s.empty() && ((unsigned char)s.back() & 0xc0) == 0x80)
++        s.pop_back();
++    if (!s.empty())
++        s.pop_back();
++}
++
++// ---------- the page on the screen
++
++static void brClampTop(void)
++{
++    int rows = brContentRows();
++    uint32_t n = br.doc.lines.size();
++    uint32_t maxTop = n > (uint32_t)rows ? n - rows : 0;
++    if (br.top > maxTop)
++        br.top = maxTop;
++}
++
++static bool brLinkVisible(int link)
++{
++    if (link < 0 || link >= (int)br.doc.links.size())
++        return false;
++    uint32_t line = br.doc.links[link].line;
++    return line >= br.top && line < br.top + brContentRows();
++}
++
++// the first link on the screen (from the top or from the bottom), -1 when there's none
++static int brFirstVisible(bool fromBottom)
++{
++    int found = -1;
++    for (uint16_t k : br.order) {
++        if (brLinkVisible(k)) {
++            found = k;
++            if (!fromBottom)
++                break;
++        }
++    }
++    return found;
++}
++
++// the page drawn again from what was fetched (the fields' values changed), or for the first time
++static void brLayout(void)
++{
++    web::render(br.body, br.type, br.html, br.url, br.cols, br.doc, &br.values);
++    br.order.clear();
++    std::vector<bool> seen(br.doc.links.size());
++    for (const web::Span &s : br.doc.spans)
++        if (s.link < seen.size() && !seen[s.link]) {
++            seen[s.link] = true;
++            br.order.push_back(s.link);
++        }
++    std::stable_sort(br.order.begin(), br.order.end(),
++                     [](uint16_t a, uint16_t b) { return br.doc.links[a].line < br.doc.links[b].line; });
++    brClampTop();
++}
++
++// a page of our own (the home page, the WiFi networks, a message)
++static void brShowHtml(const web::pstring &url, const web::pstring &html)
++{
++    br.url = url;
++    br.body = html;
++    br.type = "text/html; charset=utf-8";
++    br.html = true;
++    br.values.clear();
++    br.top = 0;
++    brLayout();
++    br.sel = brFirstVisible(false);
++    brRedraw();
++}
++
++static web::pstring brWifiLine(void)
++{
++    if (br.shared)
++        return "";
++    web::pstring s = "<p>WiFi: " + brEscape(web::wifiSsid());
++    std::string ip = web::wifiIp();
++    if (!ip.empty())
++        s += " (" + brEscape(ip) + ")";
++    s += " <a href=\"about:wifi\">change</a></p>";
++    return s;
++}
++
++static void brHome(void)
++{
++    web::pstring html = "<title>WSHTF browser</title><h1>WSHTF browser</h1>"
++                        "<form action=\"https://lite.duckduckgo.com/lite/\" method=\"get\">"
++                        "<input name=\"q\"> <input type=\"submit\" value=\"Search\"></form>"
++                        "<ul><li><a href=\"https://lite.duckduckgo.com/lite/\">DuckDuckGo Lite</a>"
++                        "<li><a href=\"https://en.m.wikipedia.org/\">Wikipedia</a>"
++                        "<li><a href=\"http://frogfind.com/\">FrogFind (pages made simple)</a>"
++                        "<li><a href=\"http://68k.news/\">68k.news</a>"
++                        "<li><a href=\"https://text.npr.org/\">NPR text</a>"
++                        "<li><a href=\"https://lite.cnn.com/\">CNN lite</a></ul>";
++    html += brWifiLine();
++    html += "<h2>Keys</h2><ul>"
++            "<li>Trackball up / down, W / S: the previous / next link"
++            "<li>Enter, trackball right: follow it (type into a field)"
++            "<li>Backspace, trackball left: back"
++            "<li>Space / B: a page down / up, J / K: a line"
++            "<li>G: go to an address (or search), Shift+G: change this one"
++            "<li>/: find in the page, N: find again"
++            "<li>R: reload, Z: stop, I: about this page, M: this page, Q: close"
++            "<li>Typing: Enter is done, Backspace on an empty line stops</ul>";
++    brShowHtml(browserHomeUrl, html);
++}
++
++static void brWifiPage(const std::string &message)
++{
++    web::pstring html = "<title>WiFi</title><h1>WiFi for the browser</h1>";
++    if (!message.empty())
++        html += "<p>" + brEscape(message) + "</p>";
++    web::WifiState s = web::wifiState();
++    if (s == web::WifiState::Scanning) {
++        html += "<p>Looking for networks...</p>";
++    } else {
++        if (br.nets.empty())
++            html += "<p>No networks found.</p>";
++        html += "<ul>";
++        for (size_t i = 0; i < br.nets.size() && i < 40; i++) {
++            const web::Network &n = br.nets[i];
++            int bars = n.rssi >= -55 ? 4 : n.rssi >= -67 ? 3 : n.rssi >= -78 ? 2 : 1;
++            char extra[40];
++            snprintf(extra, sizeof(extra), " %.*s%s%s", bars, "||||", n.open ? " open" : "",
++                     n.ssid == br.savedSsid ? " saved" : "");
++            html += "<li><a href=\"about:wifi-join?" + web::pstr(std::to_string(i)) + "\">" + brEscape(n.ssid) + "</a>" +
++                    brEscape(extra);
++        }
++        html += "</ul><p><a href=\"about:wifi-scan\">Look again</a></p>";
++    }
++    html += "<p><a href=\"about:close\">Close the browser</a></p>";
++    brShowHtml("about:wifi", html);
++}
++
++static void brAskPage(void)
++{
++    brShowHtml("about:start", "<title>Browser</title><h1>WSHTF browser</h1>"
++                              "<p>The browser needs WiFi of its own. Bluetooth goes off for it, and the T-Deck "
++                              "restarts when you close the browser.</p>"
++                              "<p><a href=\"about:start-wifi\">Bluetooth off, then WiFi</a></p>"
++                              "<p><a href=\"about:close\">Close</a></p>");
++}
++
++static void brMessagePage(const web::pstring &url, const std::string &title, const std::string &text)
++{
++    brShowHtml(url, "<title>" + brEscape(title) + "</title><h1>" + brEscape(title) + "</h1><p>" + brEscape(text) +
++                        "</p><p><a href=\"about:home\">Home</a></p>");
++}
++
++// ---------- going places
++
++static void brStartLoad(const web::pstring &url, const web::pstring &post, bool push)
++{
++    if (web::fetchState() == web::FetchState::Busy) {
++        // the one before is still stopping: this one after it
++        web::fetchCancel();
++        br.queued = true;
++        br.queuedUrl = url;
++        br.queuedPost = post;
++        br.queuedPush = push;
++        br.loading = true;
++        brRedraw();
++        return;
++    }
++    br.queued = false;
++    if (!web::fetchStart(url, post)) {
++        br.status = "Busy, try again";
++        return;
++    }
++    br.loading = true;
++    br.push = push;
++    br.loadUrl = url;
++    br.loadPost = post;
++    brRedraw();
++}
++
++static void brPushHistory(void)
++{
++    if (br.url.empty() || br.url == "about:start")
++        return;
++    if (br.history.size() >= 40)
++        br.history.erase(br.history.begin());
++    br.history.push_back(BrowserVisit{br.url, br.top, br.sel});
++}
++
++static void browserClose(void);
++
++static void brJoin(const std::string &ssid, const std::string &psk)
++{
++    br.wifiNet = ssid;
++    br.autoJoin = false;
++    web::wifiConnect(ssid, psk);
++    br.lastWifi = web::WifiState::Connecting;
++    br.savedPsk = psk; // saved once it's connected
++    br.status = "Connecting to " + ssid + "...";
++    brRedraw();
++}
++
++// an address of our own (about:...), or one to fetch; push: the page we leave goes into the history
++static void brGo(web::pstring url, const web::pstring &post, bool push)
++{
++    br.status.clear();
++    web::pstring scheme = web::urlScheme(url);
++    if (scheme == "about") {
++        if (url == "about:close") {
++            browserClose();
++            return;
++        }
++        if (url == "about:start-wifi") {
++            br.stage = eBrBluetoothOff;
++            br.status = "Turning Bluetooth off...";
++            brRedraw();
++            return;
++        }
++        if (url == "about:wifi-scan" || url == "about:wifi") {
++            if (push && url == "about:wifi")
++                brPushHistory();
++            web::wifiScan();
++            br.nets.clear();
++            br.stage = eBrWifi;
++            brWifiPage("");
++            return;
++        }
++        if (url.compare(0, 16, "about:wifi-join?") == 0) {
++            size_t i = atoi(url.c_str() + 16);
++            if (i >= br.nets.size())
++                return;
++            const web::Network &n = br.nets[i];
++            if (n.open) {
++                brJoin(n.ssid, "");
++            } else {
++                br.input = eBrInPassword;
++                br.wifiNet = n.ssid;
++                br.prompt = web::pstr("Password for " + n.ssid + ": ");
++                br.typed = web::pstr(n.ssid == br.savedSsid ? br.savedPsk : "");
++                brRedraw();
++            }
++            return;
++        }
++        if (push)
++            brPushHistory();
++        if (url == "about:home")
++            brHome();
++        else
++            brMessagePage(url, "Not found", "There's no page " + web::str(url) + ".");
++        return;
++    }
++    if (scheme.empty()) {
++        // typed without http: an address when it looks like one, a search otherwise
++        bool address = url.find(' ') == web::pstring::npos && url.find('.') != web::pstring::npos;
++        if (address) {
++            url = "https://" + url;
++        } else {
++            web::pstring q;
++            web::formEncode(q, url);
++            url = "https://lite.duckduckgo.com/lite/?q=" + q;
++        }
++        scheme = web::urlScheme(url);
++    }
++    if (scheme != "http" && scheme != "https") {
++        br.status = "Can't open " + web::str(scheme) + ": links";
++        brRedraw();
++        return;
++    }
++    // a place on this page
++    if (post.empty() && !web::urlFragment(url).empty() && web::urlWithoutFragment(url) == web::urlWithoutFragment(br.url)) {
++        int line = br.doc.anchorLine(web::urlFragment(url));
++        if (line >= 0) {
++            if (push)
++                brPushHistory();
++            br.url = url;
++            br.top = line;
++            brClampTop();
++            br.sel = brFirstVisible(false);
++            brRedraw();
++            return;
++        }
++    }
++    br.restoreSel = -2;
++    brStartLoad(url, post, push);
++}
++
++static void brFollow(int link);
++
++// a page is there: drawn, the history kept
++static void brLoaded(web::Result &res)
++{
++    br.loading = false;
++    if (br.push)
++        brPushHistory();
++    br.push = false;
++    web::pstring type = res.contentType;
++    for (char &c : type)
++        c = tolower((unsigned char)c);
++    bool html = type.empty() || type.find("html") != web::pstring::npos || type.find("xml") != web::pstring::npos;
++    bool text = html || type.compare(0, 5, "text/") == 0 || type.find("json") != web::pstring::npos;
++    if (!text) {
++        char size[48];
++        snprintf(size, sizeof(size), "%u KB", (unsigned)(res.body.size() / 1024));
++        brMessagePage(res.url, "Not shown", "This is " + web::str(res.contentType) + " (" + size +
++                                                "): the browser shows only text and web pages.");
++        return;
++    }
++    br.url = res.url;
++    br.body.swap(res.body);
++    br.type = res.contentType;
++    br.html = html;
++    br.values.clear();
++    br.top = 0;
++    brLayout();
++    br.sel = -1;
++    if (br.restoreSel >= -1) {
++        // back: where it was
++        br.top = br.restoreTop;
++        brClampTop();
++        br.sel = br.restoreSel < (int)br.doc.links.size() ? br.restoreSel : -1;
++    } else {
++        int line = br.doc.anchorLine(web::urlFragment(br.url));
++        if (line >= 0) {
++            br.top = line;
++            brClampTop();
++        }
++    }
++    if (!brLinkVisible(br.sel))
++        br.sel = brFirstVisible(false);
++    char msg[80] = "";
++    if (res.status >= 400)
++        snprintf(msg, sizeof(msg), "HTTP %d", res.status);
++    if (res.truncated)
++        snprintf(msg + strlen(msg), sizeof(msg) - strlen(msg), "%sOnly the first %u KB", *msg ? ", " : "",
++                 (unsigned)(web::maxPage / 1024));
++    br.status = msg;
++    brRedraw();
++}
++
++static void brBack(void)
++{
++    if (br.input != eBrInNone)
++        return;
++    if (br.loading) {
++        web::fetchCancel();
++        br.loading = false;
++        br.queued = false;
++        br.status = "Stopped";
++        brRedraw();
++        return;
++    }
++    if (br.history.empty()) {
++        br.status = "Nothing to go back to";
++        brRedraw();
++        return;
++    }
++    BrowserVisit v = br.history.back();
++    br.history.pop_back();
++    if (web::urlScheme(v.url) == "about") {
++        brGo(v.url, "", false);
++        br.top = v.top;
++        brClampTop();
++        br.sel = v.sel < (int)br.doc.links.size() ? v.sel : -1;
++        brRedraw();
++        return;
++    }
++    if (web::urlWithoutFragment(v.url) == web::urlWithoutFragment(br.url) && !br.loading) {
++        br.url = v.url;
++        br.top = v.top;
++        brClampTop();
++        br.sel = v.sel;
++        brRedraw();
++        return;
++    }
++    brStartLoad(v.url, "", false);
++    br.restoreTop = v.top;
++    br.restoreSel = v.sel;
++}
++
++// ---------- forms
++
++static web::FieldValue *brValue(int link)
++{
++    for (web::FieldValue &v : br.values)
++        if (v.link == link)
++            return &v;
++    const web::Link &l = br.doc.links[link];
++    br.values.push_back(web::FieldValue{(uint16_t)link, l.checked, br.doc.value(l)});
++    return &br.values.back();
++}
++
++static void brSubmit(uint16_t form, int submit)
++{
++    if (form >= br.doc.forms.size()) {
++        br.status = "That isn't in a form";
++        brRedraw();
++        return;
++    }
++    const web::Form &f = br.doc.forms[form];
++    web::pstring data = web::formData(br.doc, form, submit, br.values);
++    web::pstring action = br.doc.get(f.actionOff, f.actionLen);
++    if (f.post) {
++        brGo(action, data.empty() ? web::pstring("=") : data, true);
++    } else {
++        action = web::urlWithoutFragment(action);
++        size_t q = action.find('?');
++        if (q != web::pstring::npos)
++            action.resize(q);
++        brGo(action + "?" + data, "", true);
++    }
++}
++
++// how many fields there are to type into in a form
++static int brTextFields(uint16_t form)
++{
++    int n = 0;
++    for (const web::Link &l : br.doc.links)
++        if (l.form == form && (l.field == web::eFieldText || l.field == web::eFieldPassword || l.field == web::eFieldTextarea))
++            n++;
++    return n;
++}
++
++static void brRelayout(void)
++{
++    uint32_t top = br.top;
++    int sel = br.sel;
++    brLayout();
++    br.top = top;
++    brClampTop();
++    br.sel = sel;
++    brRedraw();
++}
++
++static void brFollow(int link)
++{
++    if (link < 0 || link >= (int)br.doc.links.size()) {
++        br.status = "No link here";
++        brRedraw();
++        return;
++    }
++    const web::Link &l = br.doc.links[link];
++    switch (l.field) {
++    case web::eFieldNone:
++        brGo(br.doc.url(l), "", true);
++        break;
++    case web::eFieldText:
++    case web::eFieldPassword:
++    case web::eFieldTextarea: {
++        br.input = eBrInField;
++        br.field = link;
++        web::pstring name = br.doc.url(l);
++        br.prompt = (name.empty() ? web::pstring("Text") : name) + ": ";
++        br.typed = brValue(link)->value;
++        brRedraw();
++        break;
++    }
++    case web::eFieldCheck: {
++        web::FieldValue *v = brValue(link);
++        v->checked = !v->checked;
++        brRelayout();
++        break;
++    }
++    case web::eFieldRadio: {
++        // the others of its group off
++        web::pstring name = br.doc.url(l);
++        for (size_t k = 0; k < br.doc.links.size(); k++) {
++            const web::Link &o = br.doc.links[k];
++            if (o.field == web::eFieldRadio && o.form == l.form && br.doc.url(o) == name)
++                brValue(k)->checked = (int)k == link;
++        }
++        brRelayout();
++        break;
++    }
++    case web::eFieldSelect: {
++        // the next option
++        web::FieldValue *v = brValue(link);
++        web::pstring opts = br.doc.value(l);
++        int count = std::count(opts.begin(), opts.end(), '\n');
++        if (count > 0)
++            v->checked = (v->checked + 1) % count;
++        brRelayout();
++        break;
++    }
++    case web::eFieldSubmit:
++        brSubmit(l.form, link);
++        break;
++    default:
++        break;
++    }
++}
++
++// ---------- finding in the page
++
++static void brFind(bool again)
++{
++    if (br.find.empty())
++        return;
++    web::pstring needle = br.find;
++    for (char &c : needle)
++        c = tolower((unsigned char)c);
++    uint32_t n = br.doc.lines.size();
++    for (uint32_t k = 1; k <= n; k++) {
++        uint32_t i = (br.top + (again ? k : k - 1)) % n;
++        web::pstring t = br.doc.lineText(i);
++        for (char &c : t)
++            c = tolower((unsigned char)c);
++        if (t.find(needle) != web::pstring::npos) {
++            br.top = i;
++            brClampTop();
++            if (!brLinkVisible(br.sel))
++                br.sel = brFirstVisible(false);
++            br.status = "Found: line " + std::to_string(i + 1);
++            brRedraw();
++            return;
++        }
++    }
++    br.status = "Not found: " + web::str(br.find);
++    brRedraw();
++}
++
++// ---------- moving
++
++static void brScroll(int lines)
++{
++    int64_t top = (int64_t)br.top + lines;
++    br.top = top < 0 ? 0 : (uint32_t)top;
++    brClampTop();
++    if (!brLinkVisible(br.sel))
++        br.sel = brFirstVisible(lines < 0);
++    brRedraw();
++}
++
++// the next (dir 1) or previous (-1) link: on the screen, or the screen goes along to it; a page at a time when
++// it's further away
++static void brMoveLink(int dir)
++{
++    int rows = brContentRows();
++    int at = -1;
++    for (size_t k = 0; k < br.order.size(); k++)
++        if (br.order[k] == br.sel)
++            at = k;
++    int next = -1;
++    if (at >= 0 && brLinkVisible(br.sel)) {
++        if (at + dir >= 0 && at + dir < (int)br.order.size())
++            next = br.order[at + dir];
++    } else {
++        next = brFirstVisible(dir < 0);
++    }
++    uint32_t last = br.doc.lines.size();
++    if (next >= 0) {
++        uint32_t line = br.doc.links[next].line;
++        if (brLinkVisible(next)) {
++            br.sel = next;
++        } else if (dir > 0 && line < br.top + 2 * rows) {
++            br.sel = next;
++            br.top = line - rows + 1 + rows / 3;
++        } else if (dir < 0 && line + rows >= br.top) {
++            br.sel = next;
++            br.top = line > (uint32_t)(rows / 3) ? line - rows / 3 : 0;
++        } else {
++            brScroll(dir * (rows - 1));
++            return;
++        }
++        brClampTop();
++        brRedraw();
++        return;
++    }
++    // no link that way: a page
++    if ((dir > 0 && br.top + rows < last) || (dir < 0 && br.top > 0))
++        brScroll(dir * (rows - 1));
++}
++
++// ---------- the keys
++
++static void brTyped(void)
++{
++    BrowserInput kind = br.input;
++    br.input = eBrInNone;
++    web::pstring text = br.typed;
++    if (kind == eBrInUrl) {
++        if (!text.empty())
++            brGo(text, "", true);
++    } else if (kind == eBrInFind) {
++        br.find = text;
++        brFind(false);
++    } else if (kind == eBrInPassword) {
++        brJoin(br.wifiNet, web::str(text));
++    } else if (kind == eBrInField && br.field >= 0 && br.field < (int)br.doc.links.size()) {
++        brValue(br.field)->value = text;
++        const web::Link &l = br.doc.links[br.field];
++        uint16_t form = l.form;
++        // the only field to type into (a search box): sent at once, as a browser does on Enter
++        if (l.field != web::eFieldTextarea && brTextFields(form) == 1 && form < br.doc.forms.size()) {
++            int submit = -1;
++            for (size_t k = 0; k < br.doc.links.size() && submit < 0; k++)
++                if (br.doc.links[k].form == form && br.doc.links[k].field == web::eFieldSubmit)
++                    submit = k;
++            brSubmit(form, submit);
++        } else {
++            brRelayout();
++        }
++    }
++    brRedraw();
++}
++
++static void browserInput(uint32_t key)
++{
++    if (br.restarting)
++        return;
++    bool enter = key == LV_KEY_ENTER || key == '\r' || key == '\n';
++    if (br.input != eBrInNone) {
++        if (enter) {
++            brTyped();
++        } else if (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL) {
++            if (br.typed.empty())
++                br.input = eBrInNone;
++            else
++                brPopUtf8(br.typed);
++        } else if (key == LV_KEY_ESC || key == LV_KEY_LEFT) {
++            br.input = eBrInNone;
++        } else if (key >= ' ' && key != 127 && key < 0x10000) {
++            if (br.typed.size() < 1000)
++                brAppendUtf8(br.typed, key);
++        }
++        brRedraw();
++        return;
++    }
++    if (!br.status.empty()) {
++        br.status.clear();
++        brRedraw();
++    }
++    uint32_t k = key < 0x80 ? key : 0;
++    switch (k) {
++    case 'q':
++    case 'Q':
++        browserClose();
++        return;
++    case 'g':
++    case 'G':
++        if (!brOnline())
++            return;
++        br.input = eBrInUrl;
++        br.prompt = "Go to: ";
++        br.typed = k == 'G' && web::urlScheme(br.url) != "about" ? br.url : web::pstring();
++        brRedraw();
++        return;
++    case '/':
++        br.input = eBrInFind;
++        br.prompt = "Find: ";
++        br.typed = br.find;
++        brRedraw();
++        return;
++    case 'n':
++    case 'N':
++        brFind(true);
++        return;
++    case 's':
++    case 'S':
++    case '\t':
++        brMoveLink(1);
++        return;
++    case 'w':
++    case 'W':
++        brMoveLink(-1);
++        return;
++    case ' ':
++    case 'f':
++    case 'F':
++        brScroll(brContentRows() - 1);
++        return;
++    case 'b':
++    case 'B':
++        brScroll(-(brContentRows() - 1));
++        return;
++    case 'j':
++    case 'J':
++        brScroll(1);
++        return;
++    case 'k':
++    case 'K':
++        brScroll(-1);
++        return;
++    case 'r':
++    case 'R':
++        if (web::urlScheme(br.url) == "http" || web::urlScheme(br.url) == "https") {
++            br.restoreTop = br.top;
++            br.restoreSel = br.sel;
++            brStartLoad(br.url, "", false);
++        }
++        return;
++    case 'z':
++    case 'Z':
++    case 'x':
++    case 'X':
++        if (br.loading) {
++            web::fetchCancel();
++            br.loading = false;
++            br.queued = false;
++            br.status = "Stopped";
++            brRedraw();
++        }
++        return;
++    case 'm':
++    case 'M':
++        if (brOnline())
++            brGo(browserHomeUrl, "", true);
++        return;
++    case 'i':
++    case 'I': {
++        char buf[64];
++        snprintf(buf, sizeof(buf), " (%u lines, %u links, %u KB)", (unsigned)br.doc.lines.size(), (unsigned)br.order.size(),
++                 (unsigned)(br.body.size() / 1024));
++        br.status = web::str(br.url) + buf;
++        brRedraw();
++        return;
++    }
++    }
++    if (enter || key == LV_KEY_RIGHT)
++        brFollow(br.sel);
++    else if (key == LV_KEY_BACKSPACE || key == LV_KEY_LEFT || key == LV_KEY_ESC)
++        brBack();
++    else if (key == LV_KEY_DOWN)
++        brMoveLink(1);
++    else if (key == LV_KEY_UP)
++        brMoveLink(-1);
++}
++
++static bool browserActive(bool locked)
++{
++    return browserOpen() && !locked;
++}
++
++bool TFTView_320x240::browserKey(lv_indev_t *indev, uint32_t key)
++{
++    if (!browserActive(screenLocked))
++        return false;
++    browserInput(key);
++    return true;
++}
++
++// the trackball: up and down from link to link, to the right follows, to the left back, pressed is Enter; a
++// press counts once (the driver repeats it while it's held)
++bool TFTView_320x240::browserEncoder(lv_indev_t *indev, lv_indev_data_t *data)
++{
++    if (!browserActive(screenLocked))
++        return false;
++    static uint32_t down = 0;
++    for (int k = 0; k < std::abs(data->enc_diff); k++)
++        browserInput(data->enc_diff < 0 ? LV_KEY_UP : LV_KEY_DOWN);
++    uint32_t pressed = data->state == LV_INDEV_STATE_PRESSED ? data->key : 0;
++    if (pressed && pressed != down)
++        browserInput(pressed == LV_KEY_DOWN ? LV_KEY_LEFT : pressed == LV_KEY_UP ? LV_KEY_RIGHT : pressed);
++    down = pressed;
++    if (data->enc_diff || pressed)
++        lv_display_trigger_activity(lv_display_get_default());
++    data->enc_diff = 0;
++    data->state = LV_INDEV_STATE_RELEASED;
++    data->key = 0;
++    return true;
++}
++
++// a tap on a link follows it
++static void brClicked(lv_event_t *e)
++{
++    lv_indev_t *indev = lv_indev_active();
++    if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER || br.input != eBrInNone)
++        return;
++    lv_point_t p;
++    lv_indev_get_point(indev, &p);
++    lv_area_t area;
++    lv_obj_get_coords(br.panel, &area);
++    int row = (p.y - area.y1 - br.oy) / notesCellH, col = (p.x - area.x1 - br.ox) / notesCellW;
++    if (row < 1 || row > brContentRows())
++        return;
++    uint32_t line = br.top + row - 1;
++    for (const web::Span &s : br.doc.spans)
++        if (s.line == line && col >= s.col && col < s.end) {
++            br.sel = s.link;
++            brFollow(s.link);
++            return;
++        }
++}
++
++// ---------- drawing
++
++static void brCell(int row, int col, const char *ch, uint32_t fg, uint32_t bg = 0)
++{
++    if (row < 0 || row >= br.rows || col < 0 || col >= br.cols)
++        return;
++    BrowserCell &c = br.grid[row * br.cols + col];
++    strncpy(c.ch, ch, 4);
++    c.ch[4] = 0;
++    c.fg = fg;
++    if (bg)
++        c.bg = bg;
++}
++
++// UTF-8 text from col on; the column after it
++static int brPut(int row, int col, const web::pstring &s, uint32_t fg, uint32_t bg = 0, int maxCol = INT_MAX)
++{
++    for (size_t i = 0; i < s.size() && col < br.cols && col < maxCol;) {
++        unsigned char c = s[i];
++        size_t n = c < 0x80 ? 1 : c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : 2;
++        char ch[5] = {};
++        memcpy(ch, s.data() + i, std::min(n, s.size() - i));
++        brCell(row, col++, ch, fg, bg);
++        i += n;
++    }
++    return col;
++}
++
++static int brChars(const web::pstring &s)
++{
++    int n = 0;
++    for (unsigned char c : s)
++        if ((c & 0xc0) != 0x80)
++            n++;
++    return n;
++}
++
++// the last cols characters of s
++static web::pstring brTail(const web::pstring &s, int cols)
++{
++    int skip = brChars(s) - cols;
++    size_t i = 0;
++    while (skip > 0 && i < s.size()) {
++        i++;
++        while (i < s.size() && ((unsigned char)s[i] & 0xc0) == 0x80)
++            i++;
++        skip--;
++    }
++    return s.substr(i);
++}
++
++constexpr uint32_t brText = 0xd0d0d0, brHeading = 0xffd75f, brPre = 0xa8d8a8, brLink = 0x5fafff, brFieldFg = 0xffff87,
++                   brBar = 0x1d4f91, brStatusBg = 0x303030, brSelBg = 0x5fafff, brFieldSelBg = 0xffff87;
++
++static void browserDraw(lv_event_t *e)
++{
++    if (br.grid.empty())
++        return;
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(br.panel, &area);
++    int cols = br.cols, rows = br.rows, content = brContentRows();
++    for (BrowserCell &c : br.grid) {
++        strcpy(c.ch, " ");
++        c.fg = brText;
++        c.bg = 0;
++    }
++    // the title bar
++    for (int c = 0; c < cols; c++)
++        brCell(0, c, " ", 0xffffff, brBar);
++    web::pstring title = br.doc.title.empty() ? br.url : br.doc.title;
++    uint32_t n = br.doc.lines.size();
++    char where[16] = "";
++    if (n > (uint32_t)content)
++        snprintf(where, sizeof(where), " %u%%", (unsigned)std::min<uint32_t>(100, (br.top + content) * 100 / n));
++    int whereCols = strlen(where);
++    brPut(0, 1, title, 0xffffff, brBar, cols - whereCols - 1);
++    brPut(0, cols - whereCols, where, 0xc0d8ff, brBar);
++
++    // the page
++    size_t span = 0;
++    while (span < br.doc.spans.size() && br.doc.spans[span].line < br.top)
++        span++;
++    for (int r = 0; r < content; r++) {
++        uint32_t line = br.top + r;
++        if (line >= n)
++            break;
++        const web::Line &l = br.doc.lines[line];
++        uint32_t fg = l.kind == web::eLineHeading ? brHeading : l.kind == web::eLinePre ? brPre : brText;
++        brPut(r + 1, 0, br.doc.text.substr(l.off, l.len), fg);
++        for (; span < br.doc.spans.size() && br.doc.spans[span].line == line; span++) {
++            const web::Span &s = br.doc.spans[span];
++            bool field = br.doc.links[s.link].field != web::eFieldNone;
++            bool sel = s.link == br.sel;
++            for (int c = s.col; c < s.end && c < cols; c++) {
++                BrowserCell &cell = br.grid[(r + 1) * cols + c];
++                cell.fg = sel ? 0x000001 : field ? brFieldFg : brLink;
++                cell.bg = sel ? (field ? brFieldSelBg : brSelBg) : 0;
++            }
++        }
++    }
++
++    // the status line
++    int st = rows - 1, cursor = -1;
++    for (int c = 0; c < cols; c++)
++        brCell(st, c, " ", brText, brStatusBg);
++    if (br.restarting) {
++        brPut(st, 0, "Restarting...", 0xffffff, brStatusBg);
++    } else if (br.input != eBrInNone) {
++        web::pstring shown = br.typed;
++        if (br.input == eBrInPassword) {
++            // the password as typed: it's on the T-Deck's own screen
++        } else if (br.input == eBrInField && br.field >= 0 && br.field < (int)br.doc.links.size() &&
++                   br.doc.links[br.field].field == web::eFieldPassword) {
++            shown = web::pstring(brChars(br.typed), '*');
++        }
++        int promptCols = std::min(brChars(br.prompt), cols / 2);
++        int at = brPut(st, 0, br.prompt, 0xffd75f, brStatusBg, promptCols);
++        cursor = brPut(st, at, brTail(shown, cols - at - 1), 0xffffff, brStatusBg);
++    } else if (br.loading) {
++        std::string p = br.queued ? "Stopping..." : web::fetchProgress();
++        brPut(st, 0, web::pstr(p + " (Z stops)"), 0xffffff, brStatusBg);
++    } else if (!br.status.empty()) {
++        brPut(st, 0, web::pstr(br.status), 0xffd75f, brStatusBg);
++    } else if (br.sel >= 0 && br.sel < (int)br.doc.links.size()) {
++        const web::Link &l = br.doc.links[br.sel];
++        web::pstring what;
++        switch (l.field) {
++        case web::eFieldNone:
++            what = br.doc.url(l);
++            break;
++        case web::eFieldText:
++        case web::eFieldPassword:
++        case web::eFieldTextarea:
++            what = "Enter: type into " + (l.urlLen ? br.doc.url(l) : web::pstring("the field"));
++            break;
++        case web::eFieldSubmit:
++            what = "Enter: send the form";
++            break;
++        case web::eFieldSelect:
++            what = "Enter: the next choice";
++            break;
++        default:
++            what = "Enter: on / off";
++            break;
++        }
++        brPut(st, 0, what, 0xc0c0c0, brStatusBg);
++    } else if (brOnline()) {
++        brPut(st, 0, "G: go to an address, M: home, Q: close", 0xa0a0a0, brStatusBg);
++    }
++
++    // the cells: backgrounds, then the text in runs of one colour
++    lv_draw_rect_dsc_t rd;
++    lv_draw_rect_dsc_init(&rd);
++    rd.bg_opa = LV_OPA_COVER;
++    rd.radius = 0;
++    lv_draw_label_dsc_t ld;
++    lv_draw_label_dsc_init(&ld);
++    ld.font = &notes_font_mono_12;
++    ld.text_local = 1;
++    int32_t ox = area.x1 + br.ox, oy = area.y1 + br.oy;
++    // the title bar and the status line across the whole width
++    for (int r : {0, rows - 1}) {
++        lv_area_t a = {area.x1, oy + r * notesCellH, area.x2, oy + r * notesCellH + notesCellH - 1};
++        if (r == 0)
++            a.y1 = area.y1;
++        if (r == rows - 1)
++            a.y2 = area.y2;
++        rd.bg_color = lv_color_hex(r == 0 ? brBar : brStatusBg);
++        lv_draw_rect(layer, &rd, &a);
++    }
++    for (int r = 0; r < rows; r++) {
++        for (int c = 0; c < cols;) {
++            uint32_t bg = br.grid[r * cols + c].bg;
++            int c2 = c + 1;
++            while (c2 < cols && br.grid[r * cols + c2].bg == bg)
++                c2++;
++            if (bg && !((r == 0 && bg == brBar) || (r == rows - 1 && bg == brStatusBg))) {
++                lv_area_t a;
++                a.x1 = ox + c * notesCellW;
++                a.y1 = oy + r * notesCellH;
++                a.x2 = a.x1 + (c2 - c) * notesCellW - 1;
++                a.y2 = a.y1 + notesCellH - 1;
++                rd.bg_color = lv_color_hex(bg);
++                lv_draw_rect(layer, &rd, &a);
++            }
++            c = c2;
++        }
++        for (int c = 0; c < cols;) {
++            uint32_t fg = br.grid[r * cols + c].fg;
++            int c2 = c;
++            std::string run;
++            bool ink = false;
++            while (c2 < cols && br.grid[r * cols + c2].fg == fg) {
++                run += br.grid[r * cols + c2].ch;
++                ink |= strcmp(br.grid[r * cols + c2].ch, " ") != 0;
++                c2++;
++            }
++            if (ink) {
++                lv_area_t a;
++                a.x1 = ox + c * notesCellW;
++                a.y1 = oy + r * notesCellH;
++                a.x2 = a.x1 + (c2 - c + 1) * notesCellW;
++                a.y2 = a.y1 + notesCellH - 1;
++                ld.color = lv_color_hex(fg);
++                ld.text = run.c_str();
++                lv_draw_label(layer, &ld, &a);
++            }
++            c = c2;
++        }
++    }
++    if (cursor >= 0) {
++        lv_area_t a;
++        a.x1 = ox + std::min(cursor, cols - 1) * notesCellW;
++        a.y1 = oy + st * notesCellH;
++        a.x2 = a.x1 + 1;
++        a.y2 = a.y1 + notesCellH - 1;
++        rd.bg_color = lv_color_hex(0xffffff);
++        lv_draw_rect(layer, &rd, &a);
++    }
++}
++
++// ---------- the app
++
++// what's loading, WiFi, Bluetooth going off; the status line while it changes
++static void browserTick(lv_timer_t *)
++{
++    if (!browserOpen() || br.restarting)
++        return;
++    if (br.stage == eBrBluetoothOff && wuiBluetoothOffDone && wuiBluetoothOffDone()) {
++        br.status.clear();
++        brGo("about:wifi-scan", "", false);
++        br.autoJoin = !br.savedSsid.empty();
++        br.lastWifi = web::WifiState::Scanning;
++    }
++    if (br.stage == eBrWifi) {
++        web::WifiState s = web::wifiState();
++        if (s != br.lastWifi) {
++            web::WifiState was = br.lastWifi;
++            br.lastWifi = s;
++            if (s == web::WifiState::Scanned) {
++                br.nets = web::wifiNetworks();
++                bool joined = false;
++                if (br.autoJoin)
++                    for (const web::Network &n : br.nets)
++                        if (n.ssid == br.savedSsid) {
++                            brJoin(n.ssid, br.savedPsk);
++                            joined = true;
++                            break;
++                        }
++                br.autoJoin = false;
++                if (!joined && br.url == "about:wifi") // (not when the reader went back to a page meanwhile)
++                    brWifiPage("");
++            } else if (s == web::WifiState::Connected) {
++                br.savedSsid = br.wifiNet;
++                saveBrowserPrefs();
++                br.stage = eBrOn;
++                br.status = "Connected to " + br.wifiNet;
++                br.history.clear();
++                brHome();
++            } else if (s == web::WifiState::Failed && br.url == "about:wifi") {
++                br.status.clear();
++                brWifiPage(was == web::WifiState::Connecting ? "Can't connect to " + br.wifiNet + " (the password?)"
++                                                             : "Can't look for networks");
++            }
++        }
++    }
++    if (br.loading || br.queued) {
++        web::FetchState s = web::fetchState();
++        if (br.queued && s != web::FetchState::Busy) {
++            web::fetchTake();
++            br.queued = false;
++            brStartLoad(br.queuedUrl, br.queuedPost, br.queuedPush);
++        } else if (!br.queued && (s == web::FetchState::Done || s == web::FetchState::Failed)) {
++            web::Result res = web::fetchTake();
++            if (s == web::FetchState::Done) {
++                brLoaded(res);
++            } else {
++                br.loading = false;
++                br.status = web::str(res.error);
++            }
++            brRedraw();
++        } else if (!br.queued && s == web::FetchState::Idle && br.loading) {
++            br.loading = false; // stopped
++            brRedraw();
++        } else {
++            std::string p = web::fetchProgress();
++            if (p != br.progressShown) {
++                br.progressShown = p;
++                brRedraw();
++            }
++        }
++    }
++}
++
++static void browserCreate(void)
++{
++    lv_obj_t *panel = br.panel = lv_obj_create(objects.main_screen);
++    lv_obj_remove_style_all(panel);
++    lv_obj_set_pos(panel, 0, 0);
++    lv_obj_set_size(panel, LV_PCT(100), LV_PCT(100));
++    lv_obj_set_style_bg_color(panel, lv_color_black(), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scrollable(panel, false);
++    lv_obj_set_click_focusable(panel, false);
++    lv_obj_set_clickable(panel, true);
++    lv_obj_add_event_cb(panel, browserDraw, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(panel, brClicked, LV_EVENT_CLICKED, NULL);
++    lv_obj_update_layout(panel);
++    int32_t w = lv_obj_get_width(panel), h = lv_obj_get_height(panel);
++    br.cols = w / notesCellW;
++    br.rows = h / notesCellH;
++    br.ox = (w - br.cols * notesCellW) / 2;
++    br.oy = (h - br.rows * notesCellH) / 2;
++    lv_obj_set_hidden(panel, true);
++    br.timer = lv_timer_create(browserTick, 100, NULL);
++    lv_timer_pause(br.timer);
++}
++
++static void browserOpenApp(lv_event_t *)
++{
++    if (!br.panel)
++        browserCreate();
++    br.grid.assign(br.cols * br.rows, BrowserCell{});
++    br.input = eBrInNone;
++    br.status.clear();
++    br.restarting = false;
++    br.loading = br.queued = false;
++    br.history.clear();
++    br.restoreSel = -2;
++    br.field = -1;
++    loadBrowserPrefs();
++    br.shared = web::wifiShared() || !wuiBluetoothOffDone;
++    lv_obj_set_hidden(br.panel, false);
++    lv_obj_move_foreground(br.panel);
++    lv_timer_resume(br.timer);
++    if (br.stage == eBrOn || br.shared) {
++        // WiFi is there (or it's on still, from before: Bluetooth is off until the restart anyway)
++        br.stage = eBrOn;
++        brHome();
++    } else if (br.stage == eBrWifi || br.stage == eBrBluetoothOff) {
++        brWifiPage("");
++    } else {
++        br.stage = eBrAsk;
++        brAskPage();
++    }
++}
++
++static void browserClose(void)
++{
++    if (br.restarting)
++        return;
++    web::fetchCancel();
++    // all the page took, back
++    br.doc = web::Doc();
++    web::pstring().swap(br.body);
++    web::pvector<web::FieldValue>().swap(br.values);
++    web::pvector<uint16_t>().swap(br.order);
++    web::pvector<BrowserVisit>().swap(br.history);
++    web::pvector<BrowserCell>().swap(br.grid);
++    br.loading = br.queued = false;
++    br.input = eBrInNone;
++    bool bluetoothOff = br.stage != eBrAsk && !br.shared;
++    if (bluetoothOff && wuiRestart) {
++        // Bluetooth is off until the restart
++        web::wifiStop();
++        br.restarting = true;
++        br.grid.assign(br.cols * br.rows, BrowserCell{});
++        brRedraw();
++        wuiRestart();
++        return;
++    }
++    lv_timer_pause(br.timer);
++    lv_obj_set_hidden(br.panel, true);
++    lv_group_focus_obj(br.button);
++}
++
++// the browser app's icon: a globe (a ring, its equator and a meridian)
++static bool browserIconShape(float x, float y)
++{
++    float dx = x - 18, dy = y - 18, r = std::hypot(dx, dy);
++    if (r > 14 && r < 16.5f)
++        return true;
++    if (r >= 14)
++        return false;
++    if (std::fabs(dy) < 1.2f || std::fabs(dx) < 1.2f)
++        return true;
++    // the meridians as an ellipse half as wide, and two parallels
++    float e = std::hypot(dx / 0.5f, dy);
++    return (e > 13 && e < 15.6f) || std::fabs(std::fabs(dy) - 8) < 1.1f;
++}
++
++static void createBrowserTile(void)
++{
++    static lv_image_dsc_t icon;
++    br.button = createAppTile(shapeIcon(icon, browserIconShape), _("Browser"), browserOpenApp);
++}
++
+ static void createTimeoutSwitch(void);
+ 
+ // "Compass": the direction we are going, from the last two GPS fixes. While the GPS logger is logging it
+@@ -33717,6 +35054,7 @@ void TFTView_320x240::init_screens(void)
+     apply_custom_layout();
+     createLovedOnesButton();
+     createNotesButton();
++    createBrowserTile();
+     // the calculators in a folder
+     static lv_image_dsc_t calculatorsIcon;
+     beginAppFolder(&calculatorsFolder, shapeIcon(calculatorsIcon, calculatorsIconShape), _("Calculators"));
