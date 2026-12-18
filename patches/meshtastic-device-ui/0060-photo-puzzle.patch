@@ -1,0 +1,574 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -33825,6 +33825,562 @@
+ 
+ #undef dga
+ 
++// "Photo puzzle": a photo from the SD card (a JPEG or PNG in the Photos app's folder) cut into 3 x 3, 4 x 4 or
++// 5 x 5 square tiles, with the last one taken out and the others slid around. Slide a tile into the gap
++// until the photo is whole again. The photo is cut square from its middle. The puzzle is made by sliding
++// tiles from the whole photo, so it can always be solved; it is kept, with the count of the moves
++
++static const char *pzlFile = "/prefs/uiphotopuzzle.dat";
++constexpr int pzlMaxPhotos = 60; // the photos offered in the question
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct PzlState {
++    uint8_t n;          // tiles in a row: 3, 4 or 5; 0 no puzzle yet
++    uint8_t cell[25];   // the tile on each place, row by row; tile n * n - 1 is the gap
++    uint32_t moves;
++    bool solved, peek;  // peek: the whole photo is shown for a look
++    std::string photo;  // the photo's file name
++    uint16_t *pixels;   // the photo's square, side x side, as it is on the board when solved
++    uint8_t pixelsN;    // the n the square was made for
++    std::string pixelsPhoto;
++    int32_t side, tile; // the board's and a tile's side in pixels
++    int32_t room;       // the most the board's side can be
++    lv_image_dsc_t whole; // the square as a picture
++    std::string error;  // why there is no photo
++    lv_obj_t *panel, *board, *status, *close, *peekButton, *newGame;
++    std::vector<lv_obj_t *> chain; // the focus order
++};
++static lv_obj_t *pzlTile; // the app tile
++static PzlState *pzlStatePtr;
++#define pzl (psramState(pzlStatePtr))
++
++static int pzlGap(void)
++{
++    int last = pzl.n * pzl.n - 1;
++    for (int i = 0; i <= last; i++)
++        if (pzl.cell[i] == last)
++            return i;
++    return 0;
++}
++
++// slides the tile beside the gap a place down (dr 1), up (-1), right (dc 1) or left (-1), into the gap;
++// false when there is no tile there
++static bool pzlSlide(int dr, int dc)
++{
++    int gap = pzlGap(), r = gap / pzl.n - dr, c = gap % pzl.n - dc;
++    if (r < 0 || r >= pzl.n || c < 0 || c >= pzl.n)
++        return false;
++    std::swap(pzl.cell[gap], pzl.cell[r * pzl.n + c]);
++    return true;
++}
++
++static bool pzlWhole(void)
++{
++    for (int i = 0; i < pzl.n * pzl.n; i++)
++        if (pzl.cell[i] != i)
++            return false;
++    return true;
++}
++
++static uint32_t pzlRandom(uint32_t below)
++{
++#ifdef ESP_PLATFORM
++    return esp_random() % below;
++#else
++    static std::random_device rd;
++    return rd() % below;
++#endif
++}
++
++// the whole photo, then many slides at random (none straight back): a puzzle that can be solved
++static void pzlShuffle(void)
++{
++    static const int8_t dirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
++    for (int i = 0; i < pzl.n * pzl.n; i++)
++        pzl.cell[i] = i;
++    int last = -1;
++    do {
++        for (int done = 0; done < 80 * pzl.n * pzl.n;) {
++            int d = pzlRandom(4);
++            if (d == (last ^ 1) || !pzlSlide(dirs[d][0], dirs[d][1]))
++                continue;
++            last = d;
++            done++;
++        }
++    } while (pzlWhole());
++    pzl.moves = 0;
++    pzl.solved = false;
++    pzl.peek = false;
++}
++
++// "<n> <moves> <solved>\n<the photo's file name>\n<the tile on each place>\n"
++static void savePzl(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(pzlFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", pzlFile);
++        return;
++    }
++    std::string s = std::to_string(pzl.n) + " " + std::to_string(pzl.moves) + " " + std::to_string(pzl.solved ? 1 : 0) + "\n" +
++                    pzl.photo + "\n";
++    for (int i = 0; i < pzl.n * pzl.n; i++)
++        s += std::to_string(pzl.cell[i]) + " ";
++    s += '\n';
++    file.write((const uint8_t *)s.data(), s.size());
++    file.close();
++}
++
++static void loadPzl(void)
++{
++    pzl.n = 0;
++    File file = fileSystem.open(pzlFile, "r");
++    if (!file)
++        return;
++    String head = file.readStringUntil('\n');
++    String photo = file.readStringUntil('\n');
++    String line = file.readStringUntil('\n');
++    file.close();
++    int n, solved;
++    unsigned moves;
++    if (sscanf(head.c_str(), "%d %u %d", &n, &moves, &solved) != 3 || n < 3 || n > 5 || photo.length() == 0)
++        return;
++    uint8_t cell[25];
++    bool seen[25] = {};
++    const char *c = line.c_str();
++    for (int i = 0; i < n * n; i++) {
++        char *end;
++        long t = strtol(c, &end, 10);
++        if (end == c || t < 0 || t >= n * n || seen[t])
++            return; // not each tile once
++        seen[t] = true;
++        cell[i] = (uint8_t)t;
++        c = end;
++    }
++    memcpy(pzl.cell, cell, sizeof(cell));
++    pzl.moves = moves;
++    pzl.photo = photo.c_str();
++    pzl.n = n;
++    pzl.solved = pzlWhole();
++}
++
++/**
++ * @brief the puzzle's photo as a square of the board's size: decoded (as the Photos app does), cut square
++ *        from its middle and brought to the board's side
++ * @return false with pzl.error when there is no such photo, or no memory
++ */
++static bool pzlLoadPhoto(void)
++{
++    if (pzl.pixels && pzl.pixelsN == pzl.n && pzl.pixelsPhoto == pzl.photo)
++        return true;
++    pzl.error.clear();
++    pzl.tile = pzl.room / pzl.n;
++    pzl.side = pzl.tile * pzl.n;
++    uint32_t side = pzl.side, w = 0, h = 0, srcW = 0, srcH = 0;
++    const char *error = nullptr;
++    uint16_t *photo = sdCard() ? lovedOnesDecode(pzl.photo, side, side, w, h, srcW, srcH, error) : nullptr;
++    if (photo && w != h && srcW && srcH) {
++        // not square: once more with room for its long side, so that its short side fills the board
++        uint32_t boxW = side, boxH = side;
++        if (srcW > srcH)
++            boxW = std::min<uint64_t>(4 * side, (uint64_t)side * srcW / srcH + 1);
++        else
++            boxH = std::min<uint64_t>(4 * side, (uint64_t)side * srcH / srcW + 1);
++        lv_free(photo);
++        error = nullptr;
++        photo = lovedOnesDecode(pzl.photo, boxW, boxH, w, h, srcW, srcH, error);
++    }
++    if (!photo || !w || !h) {
++        if (photo)
++            lv_free(photo);
++        pzl.error = !sdCard() ? _("No SD card") : error ? _(error) : _("cannot read the photo");
++        return false;
++    }
++    if (pzl.pixels) {
++        lv_image_cache_drop(&pzl.whole);
++        free(pzl.pixels);
++        pzl.pixels = nullptr;
++    }
++    size_t bytes = (size_t)side * side * 2;
++#ifdef ESP_PLATFORM
++    pzl.pixels = (uint16_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
++#endif
++    if (!pzl.pixels)
++        pzl.pixels = (uint16_t *)malloc(bytes);
++    if (!pzl.pixels) {
++        lv_free(photo);
++        pzl.error = _("out of memory");
++        return false;
++    }
++    uint32_t m = std::min(w, h), ox = (w - m) / 2, oy = (h - m) / 2;
++    for (uint32_t y = 0; y < side; y++) {
++        const uint16_t *row = photo + (size_t)(oy + y * m / side) * w + ox;
++        for (uint32_t x = 0; x < side; x++)
++            pzl.pixels[y * side + x] = row[x * m / side];
++    }
++    lv_free(photo);
++    pzl.pixelsN = pzl.n;
++    pzl.pixelsPhoto = pzl.photo;
++    lv_memzero(&pzl.whole, sizeof(pzl.whole));
++    pzl.whole.header.magic = LV_IMAGE_HEADER_MAGIC;
++    pzl.whole.header.cf = LV_COLOR_FORMAT_RGB565;
++    pzl.whole.header.w = side;
++    pzl.whole.header.h = side;
++    pzl.whole.header.stride = side * 2;
++    pzl.whole.data_size = bytes;
++    pzl.whole.data = (const uint8_t *)pzl.pixels;
++    return true;
++}
++
++static void pzlShowStatus(void)
++{
++    if (!pzl.panel)
++        return;
++    char buf[160];
++    if (!pzl.n || !pzl.pixels)
++        lv_snprintf(buf, sizeof(buf), "%s", pzl.error.empty() ? _("No puzzle") : pzl.error.c_str());
++    else if (pzl.solved)
++        lv_snprintf(buf, sizeof(buf), _("Solved in %u moves!"), (unsigned)pzl.moves);
++    else
++        lv_snprintf(buf, sizeof(buf), _("Moves %u"), (unsigned)pzl.moves);
++    lv_label_set_text(pzl.status, buf);
++    lv_label_set_text(lv_obj_get_child(pzl.peekButton, 0), pzl.peek ? _("Tiles") : _("Photo"));
++    lv_obj_invalidate(pzl.board);
++}
++
++// after one or more slides
++static void pzlMoved(int count)
++{
++    pzl.moves += count;
++    pzl.solved = pzlWhole();
++    savePzl();
++    pzlShowStatus();
++}
++
++// a key's slide: the tile beside the gap goes the arrow's way
++static bool pzlMove(int dr, int dc)
++{
++    if (!pzl.n || !pzl.pixels || pzl.solved || pzl.peek || !pzlSlide(dr, dc))
++        return false;
++    pzlMoved(1);
++    return true;
++}
++
++// a tap on a tile in the gap's row or column: it and those between slide towards the gap
++static void pzlTap(int r, int c)
++{
++    if (!pzl.n || !pzl.pixels || pzl.solved || pzl.peek)
++        return;
++    int gap = pzlGap(), gr = gap / pzl.n, gc = gap % pzl.n;
++    if ((r == gr) == (c == gc))
++        return; // the gap itself, or neither its row nor its column
++    int count = abs(r - gr) + abs(c - gc), dr = r == gr ? 0 : (gr > r ? 1 : -1), dc = c == gc ? 0 : (gc > c ? 1 : -1);
++    for (int i = 0; i < count; i++)
++        pzlSlide(dr, dc);
++    pzlMoved(count);
++}
++
++static void pzlPeek(void)
++{
++    if (!pzl.n || !pzl.pixels || pzl.solved)
++        return;
++    pzl.peek = !pzl.peek;
++    pzlShowStatus();
++}
++
++/**
++ * @brief draws the board: each tile's part of the photo where the tile is, with a thin dark edge, and the gap
++ *        dark; the whole photo when it is solved or looked at
++ */
++static void pzlDrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(pzl.board, &a);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff181818);
++    rect.radius = 3;
++    lv_draw_rect(layer, &rect, &a);
++    if (!pzl.n || !pzl.pixels)
++        return;
++    lv_draw_image_dsc_t image;
++    lv_draw_image_dsc_init(&image);
++    image.src = &pzl.whole;
++    if (pzl.solved || pzl.peek) {
++        lv_area_t all = {a.x1, a.y1, a.x1 + pzl.side - 1, a.y1 + pzl.side - 1};
++        lv_draw_image(layer, &image, &all);
++        return;
++    }
++    rect.radius = 0;
++    rect.bg_opa = LV_OPA_TRANSP;
++    rect.border_width = 1;
++    rect.border_color = lv_color_hex(0xff181818);
++    rect.border_opa = LV_OPA_70;
++    lv_area_t clip = layer->_clip_area;
++    for (int i = 0; i < pzl.n * pzl.n; i++) {
++        int t = pzl.cell[i];
++        if (t == pzl.n * pzl.n - 1)
++            continue;
++        int32_t x = a.x1 + (i % pzl.n) * pzl.tile, y = a.y1 + (i / pzl.n) * pzl.tile;
++        lv_area_t at = {x, y, x + pzl.tile - 1, y + pzl.tile - 1};
++        // the whole photo laid so that the tile's part of it is on the tile's place, and only that part drawn
++        int32_t px = x - (t % pzl.n) * pzl.tile, py = y - (t / pzl.n) * pzl.tile;
++        lv_area_t all = {px, py, px + pzl.side - 1, py + pzl.side - 1};
++        if (lv_area_intersect(&layer->_clip_area, &clip, &at))
++            lv_draw_image(layer, &image, &all);
++        layer->_clip_area = clip;
++        lv_draw_rect(layer, &rect, &at);
++    }
++}
++
++static void closePzl(void)
++{
++    lv_obj_set_hidden(pzl.panel, true);
++    lv_group_focus_obj(pzlTile);
++}
++
++static void movePzlFocus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(pzl.chain.begin(), pzl.chain.end(), obj);
++    if (it == pzl.chain.end())
++        return;
++    int32_t i = (it - pzl.chain.begin()) + step;
++    if (i >= 0 && i < (int32_t)pzl.chain.size())
++        lv_group_focus_obj(pzl.chain[i]);
++}
++
++/**
++ * @brief keys: the arrows (trackball, W A S D, H J K L) slide the tile beside the gap that way; P, Enter or Space
++ *        (the trackball press) shows the whole photo and the tiles again; Esc closes. Right with no tile to
++ *        slide goes to the buttons; on them the arrows go along them, Esc goes back
++ */
++static void pzlKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    if (obj != pzl.board && k && k < 0x80 && strchr("wasdp", (int)k)) {
++        obj = pzl.board;
++        lv_group_focus_obj(pzl.board);
++    }
++    if (obj == pzl.board) {
++        uint32_t arrow = gameArrow(key);
++        if (arrow == LV_KEY_LEFT || arrow == LV_KEY_RIGHT || arrow == LV_KEY_UP || arrow == LV_KEY_DOWN) {
++            bool moved = pzlMove(arrow == LV_KEY_DOWN ? 1 : arrow == LV_KEY_UP ? -1 : 0,
++                                 arrow == LV_KEY_RIGHT ? 1 : arrow == LV_KEY_LEFT ? -1 : 0);
++            if (!moved && key == LV_KEY_RIGHT)
++                lv_group_focus_obj(pzl.close);
++        } else if (k == 'p' || k == ' ' || key == LV_KEY_ENTER) {
++            pzlPeek();
++        } else if (key == LV_KEY_ESC) {
++            closePzl();
++        } else {
++            return;
++        }
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(pzl.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        movePzlFocus(obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *pzlButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, pzlKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++static void pzlAsk(bool withContinue, lv_obj_t *back);
++
++/**
++ * @brief the panel over the whole home panel: the board on the left; on the right close, the moves, Photo (a
++ *        look at the whole photo) and New
++ */
++static void createPzl(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = pzl.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_hidden(panel, true);
++
++    constexpr int32_t gap = 4, side = 66, b = 28;
++    pzl.room = std::min(w - 3 * gap - side, h - 2 * gap);
++    lv_obj_t *board = pzl.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_scrollable(board, false);
++    lv_obj_add_flag(board, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_LETTER_KEYS | LV_OBJ_FLAG_ARROW_KEYS));
++    lv_obj_add_event_cb(board, pzlDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            // a tap on a tile (Enter comes as a key)
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER || !pzl.n || !pzl.tile)
++                return;
++            if (pzl.peek) { // a tap on the photo: the tiles again
++                pzlPeek();
++                return;
++            }
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(pzl.board, &a);
++            int c = (pt.x - a.x1) / pzl.tile, r = (pt.y - a.y1) / pzl.tile;
++            if (pt.x >= a.x1 && pt.y >= a.y1 && r < pzl.n && c < pzl.n)
++                pzlTap(r, c);
++        },
++        LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(board, pzlKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    int32_t x = w - gap - side;
++    pzl.close = pzlButton(panel, "X", x, gap, side, b, [](lv_event_t *e) { closePzl(); });
++    pzl.status = lv_label_create(panel);
++    lv_obj_set_width(pzl.status, side);
++    lv_label_set_long_mode(pzl.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(pzl.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(pzl.status, x, gap + b + 8);
++    pzl.peekButton = pzlButton(panel, _("Photo"), x, h - 2 * (gap + b), side, b, [](lv_event_t *e) {
++        pzlPeek();
++        lv_group_focus_obj(pzl.board);
++    });
++    pzl.newGame = pzlButton(panel, _("New"), x, h - gap - b, side, b,
++                            [](lv_event_t *e) { pzlAsk(pzl.n && pzl.pixels && !pzl.solved, pzl.board); });
++    pzl.chain = {board, pzl.close, pzl.peekButton, pzl.newGame};
++}
++
++// shows the panel with the puzzle; its photo is read first when that hasn't been done ("Loading..." meanwhile)
++static void showPzl(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border, h = lv_obj_get_height(home) - 2 * border;
++    constexpr int32_t gap = 4, side = 66;
++    int32_t size = pzl.n ? (pzl.room / pzl.n) * pzl.n : pzl.room;
++    lv_obj_set_size(pzl.board, size, size);
++    lv_obj_set_pos(pzl.board, gap + (w - 3 * gap - side - size) / 2, (h - size) / 2);
++    lv_obj_set_hidden(pzl.panel, false);
++    lv_obj_move_foreground(pzl.panel);
++    if (pzl.n && !(pzl.pixels && pzl.pixelsN == pzl.n && pzl.pixelsPhoto == pzl.photo)) {
++        lv_label_set_text(pzl.status, _("Loading..."));
++        lv_refr_now(NULL);
++        if (!pzlLoadPhoto()) { // no photo, no puzzle
++            pzl.n = 0;
++            if (pzl.pixels) {
++                free(pzl.pixels);
++                pzl.pixels = nullptr;
++            }
++        }
++    }
++    pzlShowStatus();
++    lv_group_focus_obj(pzl.board);
++}
++
++// a new puzzle: which photo (one of the folder's, or one picked at random), then how many tiles; then it starts
++static void pzlAsk(bool withContinue, lv_obj_t *back)
++{
++    const char *title = _("Photo puzzle");
++    std::vector<std::string> photos = listLovedOnes();
++    if (photos.empty()) {
++        pzl.n = 0;
++        pzl.error = !sdCard() ? _("No SD card") : _("No photos on the SD card (JPEG or PNG, in the Photos app's folder)");
++        showPzl();
++        return;
++    }
++    if ((int)photos.size() > pzlMaxPhotos)
++        photos.resize(pzlMaxPhotos);
++    std::vector<std::string> answers;
++    if (withContinue)
++        answers.push_back(_("Continue the puzzle"));
++    answers.push_back(_("A photo picked at random"));
++    for (const std::string &name : photos)
++        answers.push_back(name);
++    showChoice(title, _("Which photo?"), answers, 0, [title, withContinue, photos, back](int answer) {
++        if (answer < 0)
++            return;
++        if (withContinue && answer == 0) {
++            showPzl();
++            return;
++        }
++        int pick = answer - withContinue - 1;
++        std::string photo = photos[pick < 0 ? pzlRandom(photos.size()) : pick];
++        showChoice(title, _("How many tiles?"),
++                   {_("3   3 x 3: 8 tiles"), _("4   4 x 4: 15 tiles"), _("5   5 x 5: 24 tiles")},
++                   pzl.n >= 3 ? pzl.n - 3 : 0, [photo](int answer) {
++                       if (answer < 0)
++                           return;
++                       pzl.n = 3 + answer;
++                       pzl.photo = photo;
++                       pzlShuffle();
++                       showPzl();
++                       if (pzl.n)
++                           savePzl();
++                   }, back);
++    }, back);
++}
++
++static void openPzl(void)
++{
++    if (!pzl.panel) {
++        loadPzl();
++        createPzl();
++    }
++    pzlAsk(pzl.n && !pzl.solved, pzlTile);
++}
++
++// the icon: three rows of three tiles with the last one out, in a 36 x 36 design
++static bool pzlIconShape(float x, float y)
++{
++    for (int r = 0; r < 3; r++)
++        for (int c = 0; c < 3; c++) {
++            if (r == 2 && c == 2)
++                continue;
++            float left = 4.5f + c * 9.5f, top = 4.5f + r * 9.5f;
++            float cx = std::min(std::max(x, left + 1.5f), left + 6.5f), cy = std::min(std::max(y, top + 1.5f), top + 6.5f);
++            if (std::hypot(x - cx, y - cy) < 1.5f)
++                return true;
++        }
++    return false;
++}
++
++static void createPzlTile(void)
++{
++    static lv_image_dsc_t icon;
++    pzlTile = createAppTile(shapeIcon(icon, pzlIconShape), _("Photo puzzle"), [](lv_event_t *e) { openPzl(); });
++}
++
++#undef pzl
++
+ // "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
+ // squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
+ // firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
+@@ -39011,6 +39567,7 @@
+     createSolitaireButton();
+     createHalmaButton();
+     createDgaTile();
++    createPzlTile();
+     createBlocksTile();
+     createWarshipsTile();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
