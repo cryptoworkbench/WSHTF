@@ -1,0 +1,992 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -32851,6 +32851,980 @@
+ 
+ #undef cv
+ 
++// "Don't get angry": the Dutch board game "Mens erger je niet" (the German "Mensch ärgere Dich nicht"), a
++// race around a ring of fields. Each player has four pawns that wait beside the board. A six brings one
++// onto the player's start field; from there it goes around the track by the die's count, clockwise, and
++// then into the player's four home fields, which need the exact count. A pawn that lands on another
++// player's pawn sends it back to wait; a six gives another roll; a player with nothing on the track rolls
++// up to three times for a six. The first with all four pawns home wins. The board has two sides: the
++// cross for up to four players (40 fields) and the star for up to six (48 fields). Humans and the device
++// take turns, and the die is the game's own or a real one whose results are typed in
++
++static const char *dgaFile = "/prefs/uidontgetangry.dat";
++static const uint32_t dgaColors[6] = {0xffe03030, 0xff3070f0, 0xff30b040, 0xfff0c020, 0xffb050e0, 0xfff08020};
++static const char *dgaColorNames[6] = {"Red", "Blue", "Green", "Yellow", "Purple", "Orange"};
++constexpr uint32_t dgaTickMs = 40;
++constexpr int8_t dgaNone = -2; // a pawn that can't move with this roll
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct DgaState {
++    uint8_t side;     // the side of the board: 4 the cross, 6 the star; 0 no game yet
++    uint8_t players;  // the seats in turn order, the humans first
++    uint8_t humans;
++    uint8_t realDie;  // the results of a real die are typed in
++    uint8_t turn;     // the seat to roll or move
++    int8_t winner;    // the seat that won, -1 none
++    uint8_t die;      // the last roll, 0 none
++    uint8_t phase;    // 0 the die is to be rolled, 1 a pawn is to be chosen, 2 a pawn is moving, 3 a moment with "no move"
++    uint8_t rolls;    // rolled in this turn without a move
++    int8_t pos[6][4]; // a seat's pawns: -1 waiting, from 0 the steps along the track from its start field, from track on its home fields
++    // the board
++    uint8_t track, block; // the fields around, and those from one start field to the next
++    uint8_t arm[6];       // a seat's arm of the board
++    int8_t armSeat[6];    // an arm's seat, -1 none
++    float tx[48], ty[48]; // where a field of the track is drawn, in fields from the middle
++    float hx[6][4], hy[6][4]; // an arm's home fields, from the track inwards
++    float wx[6][4], wy[6][4]; // an arm's waiting fields
++    float minX, minY, spanX, spanY;
++    float cellPx; // a field's pitch in pixels
++    // play
++    int8_t to[4];     // where each pawn of the seat to move goes with the roll, or dgaNone
++    int8_t cursor;    // the pawn to move
++    int8_t movePawn, moveTo;
++    bool passOn;      // after "no move" the turn goes to the next seat
++    int32_t waitMs;   // until the device rolls or moves, the next step of a moving pawn, the end of "no move"
++    lv_timer_t *timer; // paused while the game is closed
++    lv_obj_t *panel, *board, *name, *status, *turnDot, *close, *newGame, *dieBox, *number[6];
++    std::vector<lv_obj_t *> chain; // the focus order
++};
++static lv_obj_t *dgaTile; // the app tile
++static DgaState *dgaStatePtr;
++#define dga (psramState(dgaStatePtr))
++
++// a place on an arm of the board: rho fields out from the middle, lambda to the side (clockwise). Arm 0
++// points down, the arms go clockwise
++static void dgaPoint(int arm, float rho, float lambda, float &x, float &y)
++{
++    float a = (90 + arm * 360.0f / dga.side) * 0.0174532925f;
++    x = rho * cosf(a) - lambda * sinf(a);
++    y = rho * sinf(a) + lambda * cosf(a);
++}
++
++// builds the board of dga.side and seats dga.players around it
++static void dgaBuild(void)
++{
++    int n = dga.side;
++    dga.block = n == 4 ? 10 : 8;
++    dga.track = n * dga.block;
++    // from an arm's start field: in along its side, the corner, then out along the next arm's side to its tip
++    static const float cross[10][2] = {{5, 1}, {4, 1}, {3, 1}, {2, 1}, {1, 1}, {2, -1}, {3, -1}, {4, -1}, {5, -1}, {5, 0}};
++    static const float star[8][2] = {{5, 1}, {4, 1}, {3, 1}, {1.992f, 1.15f}, {3, -1}, {4, -1}, {5, -1}, {5, 0}};
++    // the four waiting fields beside the start field: a square in the cross's corner, a diamond between the star's arms
++    static const float crossWait[4][2] = {{4, 4}, {5, 4}, {4, 5}, {5, 5}};
++    static const float starWait[4][2] = {{3.074f, 1.775f}, {3.517f, 2.608f}, {4.017f, 1.742f}, {4.46f, 2.575f}};
++    int half = dga.block / 2;
++    float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
++    auto seen = [&](float x, float y) {
++        minX = std::min(minX, x);
++        maxX = std::max(maxX, x);
++        minY = std::min(minY, y);
++        maxY = std::max(maxY, y);
++    };
++    for (int arm = 0; arm < n; arm++) {
++        for (int i = 0; i < dga.block; i++) {
++            const float *p = n == 4 ? cross[i] : star[i];
++            int f = arm * dga.block + i;
++            dgaPoint((arm + (i >= half ? 1 : 0)) % n, p[0], p[1], dga.tx[f], dga.ty[f]);
++            seen(dga.tx[f], dga.ty[f]);
++        }
++        for (int i = 0; i < 4; i++) {
++            dgaPoint(arm, 4 - i, 0, dga.hx[arm][i], dga.hy[arm][i]);
++            const float *p = n == 4 ? crossWait[i] : starWait[i];
++            dgaPoint(arm, p[0], p[1], dga.wx[arm][i], dga.wy[arm][i]);
++            seen(dga.wx[arm][i], dga.wy[arm][i]);
++        }
++    }
++    dga.minX = minX;
++    dga.minY = minY;
++    dga.spanX = maxX - minX + 1;
++    dga.spanY = maxY - minY + 1;
++    // the seats' arms, spread around the board, in turn order (clockwise)
++    static const int8_t crossArms[5][4] = {{}, {}, {0, 2}, {0, 1, 2}, {0, 1, 2, 3}};
++    static const int8_t starArms[7][6] = {{}, {}, {0, 3}, {0, 2, 4}, {0, 1, 3, 4}, {0, 1, 2, 3, 4}, {0, 1, 2, 3, 4, 5}};
++    for (int a = 0; a < 6; a++)
++        dga.armSeat[a] = -1;
++    for (int s = 0; s < dga.players; s++) {
++        dga.arm[s] = n == 4 ? crossArms[dga.players][s] : starArms[dga.players][s];
++        dga.armSeat[dga.arm[s]] = s;
++    }
++}
++
++// the field of the track a seat's pawn is on after p steps
++static int dgaField(int seat, int p)
++{
++    return (dga.arm[seat] * dga.block + p) % dga.track;
++}
++
++// where pawn i of a seat goes with a roll, or dgaNone: a waiting pawn comes on with a six; no pawn lands on
++// one of its own, goes past the last home field, or jumps one of its own in the home fields
++static int dgaTarget(int seat, int i, int die)
++{
++    int p = dga.pos[seat][i], T = dga.track;
++    if (p < 0 && die != 6)
++        return dgaNone;
++    int to = p < 0 ? 0 : p + die;
++    if (to >= T + 4)
++        return dgaNone;
++    for (int j = 0; j < 4; j++) {
++        int q = dga.pos[seat][j];
++        if (j != i && (q == to || (q >= T && q > p && q < to)))
++            return dgaNone;
++    }
++    return to;
++}
++
++// the moves a seat has with a roll, into to[]; returns how many. A six has to bring a waiting pawn on when
++// that can be done, and while pawns wait a pawn on the start field has to make room when it can
++static int dgaMoves(int seat, int die, int8_t to[4])
++{
++    bool waiting = false, enter = false;
++    int starter = -1;
++    for (int i = 0; i < 4; i++) {
++        to[i] = dgaTarget(seat, i, die);
++        int p = dga.pos[seat][i];
++        if (p < 0) {
++            waiting = true;
++            enter = enter || to[i] != dgaNone;
++        } else if (p == 0 && to[i] != dgaNone) {
++            starter = i;
++        }
++    }
++    int count = 0;
++    for (int i = 0; i < 4; i++) {
++        if (enter ? dga.pos[seat][i] >= 0 : (waiting && starter >= 0 && i != starter))
++            to[i] = dgaNone;
++        count += to[i] != dgaNone;
++    }
++    return count;
++}
++
++// a seat with nothing on the track, and no pawn in the home fields that could still go on, rolls three times
++static bool dgaThreeRolls(int seat)
++{
++    for (int i = 0; i < 4; i++) {
++        int p = dga.pos[seat][i];
++        if (p >= 0 && p < dga.track)
++            return false;
++        if (p >= dga.track)
++            for (int die = 1; die <= 6; die++)
++                if (dgaTarget(seat, i, die) != dgaNone)
++                    return false;
++    }
++    return true;
++}
++
++static bool dgaDeviceTurn(void)
++{
++    return dga.side && dga.winner < 0 && dga.turn >= dga.humans;
++}
++
++// "<side> <players> <humans> <real die> <turn> <winner> <die> <phase> <rolls>\n<the 24 pawns' places>\n"
++static void saveDga(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(dgaFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", dgaFile);
++        return;
++    }
++    // a pawn that is moving is saved as before its move, with the roll still to be played
++    int phase = dga.phase == 1 ? 1 : 0;
++    std::string s = std::to_string(dga.side) + " " + std::to_string(dga.players) + " " + std::to_string(dga.humans) + " " +
++                    std::to_string(dga.realDie) + " " + std::to_string(dga.turn) + " " + std::to_string(dga.winner) + " " +
++                    std::to_string(phase ? dga.die : 0) + " " + std::to_string(phase) + " " + std::to_string(dga.rolls) + "\n";
++    for (int seat = 0; seat < 6; seat++)
++        for (int i = 0; i < 4; i++)
++            s += std::to_string(seat < dga.players ? dga.pos[seat][i] : -1) + " ";
++    s += '\n';
++    file.write((const uint8_t *)s.data(), s.size());
++    file.close();
++}
++
++static void loadDga(void)
++{
++    dga.side = 0;
++    File file = fileSystem.open(dgaFile, "r");
++    if (!file)
++        return;
++    String head = file.readStringUntil('\n');
++    String line = file.readStringUntil('\n');
++    file.close();
++    int side, players, humans, realDie, turn, winner, die, phase, rolls;
++    if (sscanf(head.c_str(), "%d %d %d %d %d %d %d %d %d", &side, &players, &humans, &realDie, &turn, &winner, &die, &phase,
++               &rolls) != 9 ||
++        (side != 4 && side != 6) || players < 2 || players > side || humans < 1 || humans > players || turn < 0 ||
++        turn >= players || winner < -1 || winner >= players || die < 0 || die > 6 || phase < 0 || phase > 1 || rolls < 0 ||
++        rolls > 3 || (phase == 1 && die == 0))
++        return;
++    int8_t pos[6][4];
++    const char *c = line.c_str();
++    for (int seat = 0; seat < 6; seat++)
++        for (int i = 0; i < 4; i++) {
++            char *end;
++            long p = strtol(c, &end, 10);
++            if (end == c || p < -1 || p >= side * (side == 4 ? 10 : 8) + 4)
++                return;
++            for (int j = 0; j < i; j++)
++                if (p >= 0 && pos[seat][j] == p)
++                    return; // two of a seat's pawns on one field
++            pos[seat][i] = (int8_t)p;
++            c = end;
++        }
++    dga.players = players;
++    dga.humans = humans;
++    dga.realDie = realDie != 0;
++    dga.turn = turn;
++    dga.winner = winner;
++    dga.die = die;
++    dga.phase = phase;
++    dga.rolls = rolls;
++    memcpy(dga.pos, pos, sizeof(pos));
++    dga.side = side;
++    dgaBuild();
++    dga.cursor = 0;
++    if (phase == 1) {
++        if (!dgaMoves(turn, die, dga.to)) { // not a roll with a move: rolled again
++            dga.phase = 0;
++            dga.die = 0;
++        }
++        for (int i = 3; i >= 0; i--)
++            if (dga.to[i] != dgaNone)
++                dga.cursor = i;
++    }
++    dga.waitMs = 600;
++}
++
++static void dgaShowStatus(void)
++{
++    if (!dga.panel || !dga.side)
++        return;
++    int seat = dga.winner >= 0 ? dga.winner : dga.turn;
++    bool device = seat >= dga.humans;
++    char buf[96];
++    if (dga.winner >= 0) {
++        lv_snprintf(buf, sizeof(buf), "%s", device ? _("The device wins the game") : _("wins the game!"));
++    } else if (dga.phase == 0) {
++        int roll = dgaThreeRolls(seat) && dga.rolls > 0 ? dga.rolls + 1 : 0; // which of the three rolls, after the first
++        if (dga.realDie && roll)
++            lv_snprintf(buf, sizeof(buf), device ? _("Roll %d of 3: type the device's roll (1-6)") : _("Roll %d of 3: type your roll (1-6)"),
++                        roll);
++        else if (dga.realDie)
++            lv_snprintf(buf, sizeof(buf), "%s", device ? _("Type the device's roll (1-6)") : _("Type your roll (1-6)"));
++        else if (device)
++            lv_snprintf(buf, sizeof(buf), "%s", _("The device rolls..."));
++        else if (roll)
++            lv_snprintf(buf, sizeof(buf), _("Roll %d of 3 (Enter)"), roll);
++        else
++            lv_snprintf(buf, sizeof(buf), "%s", _("Roll the die (Enter)"));
++    } else if (dga.phase == 3) {
++        lv_snprintf(buf, sizeof(buf), device ? _("Device rolled %d: no move") : _("Rolled %d: no move"), (int)dga.die);
++    } else if (dga.phase == 1 && !device) {
++        lv_snprintf(buf, sizeof(buf), _("Rolled %d: choose a pawn"), (int)dga.die);
++    } else {
++        lv_snprintf(buf, sizeof(buf), device ? _("Device rolled %d") : _("Rolled %d"), (int)dga.die);
++    }
++    lv_label_set_text(dga.name, _(dgaColorNames[seat]));
++    lv_label_set_text(dga.status, buf);
++    lv_obj_set_style_bg_color(dga.turnDot, lv_color_hex(dgaColors[seat]), LV_PART_MAIN | LV_STATE_DEFAULT);
++    for (int i = 0; i < 6; i++)
++        lv_obj_set_style_bg_color(dga.number[i], lv_color_hex(dga.die == i + 1 ? 0xff2e9a52 : 0xff216ad8),
++                                  LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_invalidate(dga.dieBox);
++    lv_obj_invalidate(dga.board);
++}
++
++// the die is to be rolled, by the next seat or once more by the same one
++static void dgaToRoll(bool pass)
++{
++    if (pass) {
++        dga.turn = (dga.turn + 1) % dga.players;
++        dga.rolls = 0;
++    }
++    dga.phase = 0;
++    dga.die = 0;
++    dga.waitMs = 500;
++    saveDga();
++    dgaShowStatus();
++}
++
++// how many pawns of the others could land on the field a seat's pawn has after p steps: those up to six
++// fields behind it, and those that wait where the field is their start field
++static int dgaDanger(int seat, int p)
++{
++    int field = dgaField(seat, p), danger = 0;
++    for (int s = 0; s < dga.players; s++) {
++        if (s == seat)
++            continue;
++        for (int j = 0; j < 4; j++) {
++            int q = dga.pos[s][j];
++            if (q < 0) {
++                danger += dgaField(s, 0) == field;
++            } else if (q < dga.track) {
++                int d = (field - dgaField(s, q) + dga.track) % dga.track;
++                danger += d >= 1 && d <= 6 && q + d < dga.track;
++            }
++        }
++    }
++    return danger;
++}
++
++// the device's pawn for the roll: it likes sending a pawn back (most one that has come far), going home,
++// coming on, getting away from pawns behind it and not ending in front of them; otherwise its front pawn
++static int dgaDevicePick(void)
++{
++    int seat = dga.turn, T = dga.track, best = -1;
++    long bestScore = LONG_MIN;
++    for (int i = 0; i < 4; i++) {
++        int p = dga.pos[seat][i], to = dga.to[i];
++        if (to == dgaNone)
++            continue;
++        long score = lv_rand(0, 3);
++        if (to >= T) {
++            score += p >= T ? 20 : 300;
++        } else {
++            for (int s = 0; s < dga.players; s++)
++                for (int j = 0; j < 4; j++) {
++                    int q = dga.pos[s][j];
++                    if (s != seat && q >= 0 && q < T && dgaField(s, q) == dgaField(seat, to))
++                        score += 400 + q * 4;
++                }
++            score += to * 2 - dgaDanger(seat, to) * 60;
++        }
++        if (p < 0)
++            score += 250;
++        else if (p < T)
++            score += dgaDanger(seat, p) * 50;
++        if (score > bestScore) {
++            bestScore = score;
++            best = i;
++        }
++    }
++    return best;
++}
++
++// a roll of the seat to move: with a move a pawn is chosen, without one the die goes on (to the same seat
++// after a six, or while it has rolls left of its three)
++static void dgaRolled(int die)
++{
++    if (!dga.side || dga.winner >= 0 || dga.phase != 0 || die < 1 || die > 6)
++        return;
++    bool three = dgaThreeRolls(dga.turn);
++    dga.die = die;
++    dga.rolls++;
++    if (dgaMoves(dga.turn, die, dga.to)) {
++        dga.phase = 1;
++        dga.waitMs = 700;
++        for (int i = 3; i >= 0; i--)
++            if (dga.to[i] != dgaNone)
++                dga.cursor = i;
++        if (dgaDeviceTurn())
++            dga.cursor = dgaDevicePick();
++        saveDga();
++    } else {
++        dga.phase = 3;
++        dga.waitMs = 1000;
++        dga.passOn = !(die == 6 || (three && dga.rolls < 3));
++    }
++    dgaShowStatus();
++}
++
++static int dgaRollDie(void)
++{
++    uint32_t r;
++    do {
++#ifdef ESP_PLATFORM
++        r = esp_random();
++#else
++        static std::random_device rd;
++        r = rd();
++#endif
++    } while (r >= 4294967292u); // the last 4 of 2^32 would favour 1 to 4
++    return 1 + r % 6;
++}
++
++// the chosen pawn sets off
++static void dgaStartMove(int pawn)
++{
++    if (dga.phase != 1 || pawn < 0 || pawn > 3 || dga.to[pawn] == dgaNone)
++        return;
++    dga.movePawn = pawn;
++    dga.moveTo = dga.to[pawn];
++    dga.phase = 2;
++    dga.waitMs = 0;
++    dgaShowStatus();
++}
++
++// the moving pawn a field on; where it ends, a pawn of another seat goes back to wait, and the game is won
++// with all four home. After a six the same seat rolls again
++static void dgaStep(void)
++{
++    int seat = dga.turn;
++    int8_t &p = dga.pos[seat][dga.movePawn];
++    p = p < 0 ? 0 : p + 1;
++    lv_obj_invalidate(dga.board);
++    if (p < dga.moveTo) {
++        dga.waitMs = 110;
++        return;
++    }
++    if (p < dga.track)
++        for (int s = 0; s < dga.players; s++)
++            for (int j = 0; j < 4; j++) {
++                int q = dga.pos[s][j];
++                if (s != seat && q >= 0 && q < dga.track && dgaField(s, q) == dgaField(seat, p))
++                    dga.pos[s][j] = -1;
++            }
++    dga.rolls = 0;
++    bool won = true;
++    for (int i = 0; i < 4; i++)
++        won = won && dga.pos[seat][i] >= dga.track;
++    if (won) {
++        dga.winner = seat;
++        dga.phase = 0;
++        saveDga();
++        dgaShowStatus();
++        return;
++    }
++    dgaToRoll(dga.die != 6);
++}
++
++static void dgaTick(lv_timer_t *timer)
++{
++    if (!dga.side || dga.winner >= 0)
++        return;
++    if (dga.waitMs > 0) {
++        dga.waitMs -= dgaTickMs;
++        if (dga.waitMs > 0)
++            return;
++    }
++    switch (dga.phase) {
++    case 0:
++        if (dgaDeviceTurn() && !dga.realDie)
++            dgaRolled(dgaRollDie());
++        break;
++    case 1:
++        if (dgaDeviceTurn())
++            dgaStartMove(dga.cursor);
++        break;
++    case 2:
++        dgaStep();
++        break;
++    case 3:
++        dgaToRoll(dga.passOn);
++        break;
++    }
++}
++
++// Enter, or a tap: a human rolls the game's die, or moves the pawn the cursor is on
++static void dgaActivate(void)
++{
++    if (dga.winner >= 0 || dgaDeviceTurn())
++        return;
++    if (dga.phase == 0 && !dga.realDie)
++        dgaRolled(dgaRollDie());
++    else if (dga.phase == 1)
++        dgaStartMove(dga.cursor);
++}
++
++// the cursor to the next or previous pawn that can move
++static void dgaMoveCursor(int step)
++{
++    for (int n = 0; n < 4; n++) {
++        dga.cursor = (dga.cursor + step + 4) % 4;
++        if (dga.to[dga.cursor] != dgaNone)
++            break;
++    }
++    lv_obj_invalidate(dga.board);
++}
++
++// where a seat's pawn stands, in fields from the middle
++static void dgaPlace(int seat, int i, int p, float &x, float &y)
++{
++    int arm = dga.arm[seat];
++    if (p < 0) {
++        x = dga.wx[arm][i];
++        y = dga.wy[arm][i];
++    } else if (p < dga.track) {
++        x = dga.tx[dgaField(seat, p)];
++        y = dga.ty[dgaField(seat, p)];
++    } else {
++        x = dga.hx[arm][p - dga.track];
++        y = dga.hy[arm][p - dga.track];
++    }
++}
++
++static void dgaCenter(float fx, float fy, int32_t &x, int32_t &y)
++{
++    lv_area_t a;
++    lv_obj_get_coords(dga.board, &a);
++    x = a.x1 + lroundf((fx - dga.minX + 0.5f) * dga.cellPx);
++    y = a.y1 + lroundf((fy - dga.minY + 0.5f) * dga.cellPx);
++}
++
++static lv_color_t dgaDim(uint32_t color, int percent)
++{
++    return lv_color_mix(lv_color_hex(color), lv_color_hex(0xff303030), percent * 255 / 100);
++}
++
++// a disc with a border, or (hollow) only its border
++static void dgaDisc(lv_layer_t *layer, float fx, float fy, int32_t r, lv_color_t fill, int32_t border, lv_color_t borderColor,
++                    bool hollow = false)
++{
++    int32_t x, y;
++    dgaCenter(fx, fy, x, y);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.radius = LV_RADIUS_CIRCLE;
++    rect.bg_color = fill;
++    rect.bg_opa = hollow ? LV_OPA_TRANSP : LV_OPA_COVER;
++    rect.border_width = border;
++    rect.border_color = borderColor;
++    lv_area_t a = {x - r, y - r, x + r, y + r};
++    lv_draw_rect(layer, &rect, &a);
++}
++
++/**
++ * @brief draws the board: the track with each seat's start field in its colour, the home and waiting fields
++ *        tinted, the pawns, and while a pawn is chosen a white ring around those that can move, the cursor
++ *        and a white dot where its pawn would go
++ */
++static void dgaDrawBoard(lv_event_t *e)
++{
++    if (!dga.side)
++        return;
++    lv_layer_t *layer = lv_event_get_layer(e);
++    int32_t r = std::max<int32_t>(4, lroundf(dga.cellPx * 0.42f)); // a field's radius
++    lv_color_t line = lv_color_hex(0xff404040), white = lv_color_hex(0xffffffff);
++    for (int f = 0; f < dga.track; f++) {
++        int seat = f % dga.block == 0 ? dga.armSeat[f / dga.block] : -1;
++        dgaDisc(layer, dga.tx[f], dga.ty[f], r, seat >= 0 ? lv_color_hex(dgaColors[seat]) : lv_color_hex(0xffe6dfcc), 1, line);
++    }
++    for (int arm = 0; arm < dga.side; arm++) {
++        int seat = dga.armSeat[arm];
++        for (int i = 0; i < 4; i++) {
++            if (seat < 0) { // an arm nobody plays
++                dgaDisc(layer, dga.hx[arm][i], dga.hy[arm][i], r, lv_color_hex(0xff5a5a5a), 1, line);
++                dgaDisc(layer, dga.wx[arm][i], dga.wy[arm][i], r - 1, lv_color_hex(0xff4a4a4a), 1, line);
++            } else {
++                dgaDisc(layer, dga.hx[arm][i], dga.hy[arm][i], r, dgaDim(dgaColors[seat], 55), 1, lv_color_hex(dgaColors[seat]));
++                dgaDisc(layer, dga.wx[arm][i], dga.wy[arm][i], r - 1, dgaDim(dgaColors[seat], 30), 1,
++                        lv_color_hex(dgaColors[seat]));
++            }
++        }
++    }
++    bool choosing = dga.winner < 0 && dga.phase == 1;
++    int32_t pr = std::max<int32_t>(3, r - 2); // a pawn's radius
++    // the pawns, seen from above: a body with a lighter head; the one that moves last, over the others
++    for (int pass = 0; pass < 2; pass++)
++        for (int seat = 0; seat < dga.players; seat++)
++            for (int i = 0; i < 4; i++) {
++                bool moving = dga.phase == 2 && seat == dga.turn && i == dga.movePawn;
++                if (moving != (pass == 1))
++                    continue;
++                float fx, fy;
++                dgaPlace(seat, i, dga.pos[seat][i], fx, fy);
++                dgaDisc(layer, fx, fy, pr, lv_color_hex(dgaColors[seat]), 1, moving ? white : lv_color_hex(0xff101010));
++                dgaDisc(layer, fx, fy, std::max<int32_t>(1, pr / 2), lv_color_mix(white, lv_color_hex(dgaColors[seat]), 110), 0,
++                        white);
++            }
++    if (!choosing)
++        return;
++    int seat = dga.turn;
++    for (int i = 0; i < 4; i++) {
++        if (dga.to[i] == dgaNone)
++            continue;
++        float fx, fy;
++        dgaPlace(seat, i, dga.pos[seat][i], fx, fy);
++        if (i != dga.cursor) {
++            if (!dgaDeviceTurn())
++                dgaDisc(layer, fx, fy, pr + 2, white, 1, white, true);
++            continue;
++        }
++        dgaDisc(layer, fx, fy, pr + 3, white, 2, lv_color_hex(0xff67ea94), true);
++        dgaPlace(seat, i, dga.to[i], fx, fy);
++        dgaDisc(layer, fx, fy, std::max<int32_t>(2, r / 3), white, 1, lv_color_hex(0xff101010));
++    }
++}
++
++/**
++ * @brief draws the game's die with the last roll's pips, empty while it is to be rolled, its edge in the
++ *        colour of the seat to move
++ */
++static void dgaDrawDie(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(dga.dieBox, &a);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.radius = 7;
++    rect.bg_color = lv_color_hex(0xfff4f0e6);
++    rect.border_width = 2;
++    rect.border_color = lv_color_hex(dga.side ? dgaColors[dga.winner >= 0 ? dga.winner : dga.turn] : 0xff404040);
++    lv_draw_rect(layer, &rect, &a);
++    // the pips of 1 to 6 on a grid of three by three, a bit a place from the top left
++    static const uint16_t pips[7] = {0, 0x010, 0x101, 0x111, 0x145, 0x155, 0x16d};
++    int32_t w = a.x2 - a.x1 + 1, step = w / 4, pr = std::max<int32_t>(2, w / 13);
++    rect.radius = LV_RADIUS_CIRCLE;
++    rect.border_width = 0;
++    rect.bg_color = lv_color_hex(0xff101010);
++    for (int i = 0; i < 9; i++) {
++        if (!(pips[dga.die <= 6 ? dga.die : 0] >> i & 1))
++            continue;
++        int32_t x = a.x1 + w / 2 + (i % 3 - 1) * step, y = a.y1 + w / 2 + (i / 3 - 1) * step;
++        lv_area_t p = {x - pr, y - pr, x + pr, y + pr};
++        lv_draw_rect(layer, &rect, &p);
++    }
++}
++
++static void closeDga(void)
++{
++    lv_timer_pause(dga.timer);
++    lv_obj_set_hidden(dga.panel, true);
++    lv_group_focus_obj(dgaTile);
++}
++
++static void moveDgaFocus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(dga.chain.begin(), dga.chain.end(), obj);
++    if (it == dga.chain.end())
++        return;
++    int32_t i = it - dga.chain.begin();
++    do
++        i += step;
++    while (i >= 0 && i < (int32_t)dga.chain.size() && lv_obj_is_hidden(dga.chain[i]));
++    if (i >= 0 && i < (int32_t)dga.chain.size())
++        lv_group_focus_obj(dga.chain[i]);
++}
++
++// the roll a key types in: 1 to 6, also the T-Deck keys with 1 to 6 printed on them (so no Alt is needed); 0 none
++static int dgaDigitKey(uint32_t key)
++{
++    static const char letters[] = "wersdf";
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    if (k >= '1' && k <= '6')
++        return k - '0';
++    const char *p = k && k < 0x80 ? strchr(letters, (int)k) : nullptr;
++    return p ? p - letters + 1 : 0;
++}
++
++/**
++ * @brief keys: Enter or Space (the trackball press) rolls the game's die and moves the pawn the cursor is on;
++ *        the arrows (trackball, W A S D, H J K L) take the cursor to the next or previous pawn that can move;
++ *        with a real die 1 to 6 (or W E R S D F) type its roll in; Esc closes. While no pawn is chosen right
++ *        goes to the buttons; on them the arrows go along them, Esc goes back
++ */
++static void dgaKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    int digit = dga.side && dga.realDie && dga.phase == 0 && dga.winner < 0 ? dgaDigitKey(key) : 0;
++    // the letters act on the board also when one of the buttons has the focus
++    if (obj != dga.board && (digit || (k && k < 0x80 && strchr("wasd ", (int)k)))) {
++        obj = dga.board;
++        lv_group_focus_obj(dga.board);
++    }
++    if (obj == dga.board) {
++        uint32_t arrow = gameArrow(key);
++        bool choosing = dga.winner < 0 && dga.phase == 1 && !dgaDeviceTurn();
++        if (digit)
++            dgaRolled(digit);
++        else if (choosing && (arrow == LV_KEY_LEFT || arrow == LV_KEY_RIGHT || arrow == LV_KEY_UP || arrow == LV_KEY_DOWN))
++            dgaMoveCursor(arrow == LV_KEY_RIGHT || arrow == LV_KEY_DOWN ? 1 : -1);
++        else if (key == LV_KEY_ENTER || k == ' ')
++            dgaActivate();
++        else if (key == LV_KEY_RIGHT)
++            lv_group_focus_obj(dga.close);
++        else if (key == LV_KEY_ESC)
++            closeDga();
++        else
++            return;
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(dga.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveDgaFocus(obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *dgaButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb,
++                           void *user = NULL)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user);
++    lv_obj_add_event_cb(btn, dgaKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++static void dgaAsk(bool withContinue, lv_obj_t *back);
++
++/**
++ * @brief the panel over the whole home panel: the board on the left; on the right close, whose turn it is and
++ *        what is to be done, the die (the game's own to tap, or the buttons 1 to 6 for a real one) and New
++ */
++static void createDga(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = dga.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    lv_obj_t *board = dga.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_scrollable(board, false);
++    lv_obj_add_flag(board, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_LETTER_KEYS | LV_OBJ_FLAG_ARROW_KEYS));
++    lv_obj_add_event_cb(board, dgaDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            // a tap: on a pawn that can move moves it, anywhere rolls the game's die (Enter comes as a key)
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER || dga.winner >= 0 || dgaDeviceTurn())
++                return;
++            if (dga.phase != 1) {
++                dgaActivate();
++                return;
++            }
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            int best = -1;
++            int32_t bestD = INT32_MAX;
++            for (int i = 0; i < 4; i++) {
++                if (dga.to[i] == dgaNone)
++                    continue;
++                float fx, fy;
++                int32_t x, y;
++                dgaPlace(dga.turn, i, dga.pos[dga.turn][i], fx, fy);
++                dgaCenter(fx, fy, x, y);
++                int32_t d = (x - pt.x) * (x - pt.x) + (y - pt.y) * (y - pt.y);
++                if (d < bestD) {
++                    bestD = d;
++                    best = i;
++                }
++            }
++            if (best >= 0 && bestD <= dga.cellPx * dga.cellPx) {
++                dga.cursor = best;
++                dgaStartMove(best);
++            }
++        },
++        LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(board, dgaKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    constexpr int32_t gap = 4, side = 66, b = 28, dieSize = 42;
++    int32_t x = w - gap - side;
++    dga.close = dgaButton(panel, "X", x, gap, side, b, [](lv_event_t *e) { closeDga(); });
++    dga.turnDot = lv_obj_create(panel);
++    lv_obj_remove_style_all(dga.turnDot);
++    lv_obj_set_size(dga.turnDot, 14, 14);
++    lv_obj_set_pos(dga.turnDot, x, gap + b + 6);
++    lv_obj_set_style_radius(dga.turnDot, LV_RADIUS_CIRCLE, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(dga.turnDot, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(dga.turnDot, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(dga.turnDot, lv_color_hex(0xff101010), LV_PART_MAIN | LV_STATE_DEFAULT);
++    dga.name = lv_label_create(panel);
++    lv_obj_set_style_text_font(dga.name, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(dga.name, x + 19, gap + b + 6);
++    dga.status = lv_label_create(panel);
++    lv_obj_set_width(dga.status, side);
++    lv_label_set_long_mode(dga.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(dga.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(dga.status, x, gap + b + 24);
++
++    // above New: the game's die, or for a real die its six results in two rows
++    int32_t dieY = h - gap - b - 6 - dieSize;
++    lv_obj_t *die = dga.dieBox = lv_obj_create(panel);
++    lv_obj_remove_style_all(die);
++    lv_obj_set_size(die, dieSize, dieSize);
++    lv_obj_set_pos(die, x + (side - dieSize) / 2, dieY);
++    lv_obj_set_scrollable(die, false);
++    lv_obj_set_clickable(die, true);
++    lv_obj_add_event_cb(die, dgaDrawDie, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        die,
++        [](lv_event_t *e) {
++            if (dga.phase == 0)
++                dgaActivate();
++            lv_group_focus_obj(dga.board);
++        },
++        LV_EVENT_CLICKED, NULL);
++    constexpr int32_t nw = 20, nh = 20;
++    for (int i = 0; i < 6; i++) {
++        char text[2] = {(char)('1' + i), 0};
++        dga.number[i] = dgaButton(
++            panel, text, x + (i % 3) * (nw + 3), dieY + (i / 3) * (nh + 2), nw, nh,
++            [](lv_event_t *e) {
++                if (dga.realDie)
++                    dgaRolled((int)(intptr_t)lv_event_get_user_data(e));
++                lv_group_focus_obj(dga.board);
++            },
++            (void *)(intptr_t)(i + 1));
++        lv_obj_set_style_text_font(dga.number[i], &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    }
++    dga.newGame = dgaButton(panel, _("New"), x, h - gap - b, side, b, [](lv_event_t *e) { dgaAsk(dga.side && dga.winner < 0, dga.board); });
++    dga.chain = {board, dga.close};
++    for (lv_obj_t *number : dga.number)
++        dga.chain.push_back(number);
++    dga.chain.push_back(dga.newGame);
++    dga.timer = lv_timer_create(dgaTick, dgaTickMs, NULL);
++    lv_timer_pause(dga.timer);
++}
++
++// lays the board out for the game's side and shows it, with the die that is played with
++static void showDga(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border, h = lv_obj_get_height(home) - 2 * border;
++    constexpr int32_t gap = 4, side = 66;
++    dga.cellPx = std::min((w - 3 * gap - side) / dga.spanX, (h - 2 * gap) / dga.spanY);
++    int32_t bw = lroundf(dga.spanX * dga.cellPx), bh = lroundf(dga.spanY * dga.cellPx);
++    lv_obj_set_size(dga.board, bw, bh);
++    lv_obj_set_pos(dga.board, gap + (w - 3 * gap - side - bw) / 2, (h - bh) / 2);
++    lv_obj_set_hidden(dga.dieBox, dga.realDie);
++    for (lv_obj_t *number : dga.number)
++        lv_obj_set_hidden(number, !dga.realDie);
++    lv_obj_set_hidden(dga.panel, false);
++    lv_obj_move_foreground(dga.panel);
++    lv_timer_resume(dga.timer);
++    dgaShowStatus();
++    lv_group_focus_obj(dga.board);
++}
++
++// a new game: the side of the board, how many humans, how many computer players, which die; then it starts
++static void dgaAsk(bool withContinue, lv_obj_t *back)
++{
++    const char *title = _("Don't get angry");
++    std::vector<std::string> answers;
++    if (withContinue)
++        answers.push_back(_("Continue the game"));
++    answers.push_back(_("4   the side for up to four players"));
++    answers.push_back(_("6   the side for up to six players"));
++    showChoice(title, _("Which side of the board?"), answers, 0, [title, withContinue, back](int answer) {
++        if (answer < 0)
++            return;
++        if (withContinue && answer == 0) {
++            showDga();
++            return;
++        }
++        int side = answer - withContinue == 0 ? 4 : 6;
++        std::vector<std::string> humans;
++        for (int n = 1; n <= side; n++) // at least one human
++            humans.push_back(std::to_string(n) + (n == 1 ? _(" human player") : _(" human players")));
++        showChoice(title, _("How many human players?"), humans, 0, [title, side, back](int answer) {
++            if (answer < 0)
++                return;
++            int nh = answer + 1;
++            std::vector<std::string> devices;
++            std::vector<int> counts;
++            for (int n = nh == 1 ? 1 : 0; nh + n <= side; n++) { // at least two players
++                char buf[64];
++                lv_snprintf(buf, sizeof(buf), n == 1 ? _("%d computer player (%d in all)") : _("%d computer players (%d in all)"),
++                            n, nh + n);
++                devices.push_back(buf);
++                counts.push_back(n);
++            }
++            showChoice(title, _("How many computer players?"), devices, 0, [title, side, nh, counts, back](int answer) {
++                if (answer < 0)
++                    return;
++                int players = nh + counts[answer];
++                showChoice(title, _("Which die?"),
++                           {_("The game's die: the device rolls it"), _("A real die: you type in each roll")},
++                           dga.realDie ? 1 : 0, [side, nh, players](int answer) {
++                               if (answer < 0)
++                                   return;
++                               dga.side = side;
++                               dga.humans = nh;
++                               dga.players = players;
++                               dga.realDie = answer == 1;
++                               dgaBuild();
++                               memset(dga.pos, -1, sizeof(dga.pos));
++                               dga.turn = 0;
++                               dga.winner = -1;
++                               dga.die = 0;
++                               dga.phase = 0;
++                               dga.rolls = 0;
++                               dga.cursor = 0;
++                               dga.waitMs = 600;
++                               saveDga();
++                               showDga();
++                           }, back);
++            }, back);
++        }, back);
++    }, back);
++}
++
++static void openDga(void)
++{
++    if (!dga.panel) {
++        loadDga();
++        createDga();
++    }
++    dgaAsk(dga.side && dga.winner < 0, dgaTile);
++}
++
++// the icon: the cross board in small, its ring of fields with the four start fields larger, in a 36 x 36 design
++static bool dgaIconShape(float x, float y)
++{
++    static const int8_t ring[10][2] = {{5, 1}, {4, 1}, {3, 1}, {2, 1}, {1, 1}, {1, 2}, {1, 3}, {1, 4}, {1, 5}, {0, 5}};
++    float dx = x - 18, dy = y - 18;
++    for (int turn = 0; turn < 4; turn++) {
++        for (int i = 0; i < 10; i++)
++            if (std::hypot(dx - ring[i][0] * 3.1f, dy - ring[i][1] * 3.1f) < (i == 0 ? 1.7f : 1.05f))
++                return true;
++        for (int i = 1; i <= 4; i++) // the home fields
++            if (std::hypot(dx - i * 3.1f, dy) < 0.75f)
++                return true;
++        float t = dx; // a quarter turn on
++        dx = -dy;
++        dy = t;
++    }
++    return false;
++}
++
++static void createDgaTile(void)
++{
++    static lv_image_dsc_t icon;
++    dgaTile = createAppTile(shapeIcon(icon, dgaIconShape), _("Don't get angry"), [](lv_event_t *e) { openDga(); });
++}
++
++#undef dga
++
+ // "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
+ // squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
+ // firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
+@@ -38036,6 +39010,7 @@
+     createTrexButton();
+     createSolitaireButton();
+     createHalmaButton();
++    createDgaTile();
+     createBlocksTile();
+     createWarshipsTile();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
