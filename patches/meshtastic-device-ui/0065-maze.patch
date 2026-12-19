@@ -1,0 +1,587 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -36490,6 +36490,575 @@
+ 
+ #undef bub
+ 
++// "Maze": a maze with one way through, new every time. You start at the top left and walk to the flag at the
++// bottom right; a step runs on along the passage until it bends, forks or ends. Four sizes, from a small maze
++// with wide passages to a huge one with narrow ones, each as large as fits the screen. The time runs from the
++// first step, the best time of each size is kept. A hint shows the way for a moment, and then the time of
++// that maze does not count as a best
++
++static const char *mzFile = "/prefs/uimaze.dat";
++constexpr uint32_t mzTickMs = 200;
++constexpr int mzMax = 32, mzSizes = 4;
++static const uint8_t mzCellPx[mzSizes] = {20, 14, 10, 7}; // a square of each size, with its wall
++
++// a square's bits
++constexpr uint8_t mzEast = 1, mzSouth = 2, mzTrail = 4, mzRoute = 8, mzSeen = 16;
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct MazeState {
++    uint8_t cell[mzMax][mzMax];       // open to the right, open downwards, walked over, on the hint's way
++    uint16_t list[mzMax * mzMax];     // the squares still to work on, while a maze is made or a way is sought
++    uint16_t from[mzMax * mzMax];     // where a square was reached from, while a way is sought
++    uint8_t cols, rows, level;        // level: which of the sizes; cols 0: no maze yet
++    uint8_t px, py;                   // where you are
++    bool running, solved, helped, newBest;
++    uint32_t startTick, elapsedMs, steps, shownSecs;
++    uint32_t best[mzSizes];           // seconds, 0 none
++    uint8_t hintTicks;
++    lv_timer_t *timer;                // paused while the game is closed
++    lv_obj_t *panel, *field, *status, *close, *hintButton, *newGame;
++    std::vector<lv_obj_t *> chain;    // the focus order
++    int32_t roomW, roomH;             // the room for the maze
++    int32_t size, line;               // a square's side with its wall, a wall's thickness
++};
++static lv_obj_t *mzTile; // the app tile
++static MazeState *mzStatePtr;
++#define mz (psramState(mzStatePtr))
++
++// a whole number from 0 to below n, different after every start
++static uint32_t mzRandom(uint32_t n)
++{
++#ifdef ESP_PLATFORM
++    return esp_random() % n;
++#else
++    static std::random_device rd;
++    return rd() % n;
++#endif
++}
++
++static void loadMz(void)
++{
++    File file = fileSystem.open(mzFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        file.close();
++        unsigned level, best[mzSizes];
++        if (sscanf(head.c_str(), "%u %u %u %u %u", &level, &best[0], &best[1], &best[2], &best[3]) == 5 && level < mzSizes) {
++            mz.level = level;
++            for (int i = 0; i < mzSizes; i++)
++                mz.best[i] = best[i];
++        }
++    }
++}
++
++static void saveMz(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(mzFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", mzFile);
++        return;
++    }
++    char buf[64];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u %u %u %u %u\n", (unsigned)mz.level, (unsigned)mz.best[0],
++                             (unsigned)mz.best[1], (unsigned)mz.best[2], (unsigned)mz.best[3]);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++// how many squares of a size fit across and down
++static void mzFit(int level, int &cols, int &rows)
++{
++    int32_t line = mzCellPx[level] > 10 ? 2 : 1;
++    cols = std::max(4, std::min(mzMax, (int)((mz.roomW - line) / mzCellPx[level])));
++    rows = std::max(4, std::min(mzMax, (int)((mz.roomH - line) / mzCellPx[level])));
++}
++
++// the way from (x, y) is open towards dir: 0 up, 1 right, 2 down, 3 left
++static bool mzOpen(int x, int y, int dir)
++{
++    switch (dir) {
++    case 0:
++        return y > 0 && (mz.cell[y - 1][x] & mzSouth);
++    case 1:
++        return x < mz.cols - 1 && (mz.cell[y][x] & mzEast);
++    case 2:
++        return y < mz.rows - 1 && (mz.cell[y][x] & mzSouth);
++    default:
++        return x > 0 && (mz.cell[y][x - 1] & mzEast);
++    }
++}
++
++static uint32_t mzTime(void)
++{
++    return mz.elapsedMs + (mz.running ? lv_tick_elaps(mz.startTick) : 0);
++}
++
++static void mzShowStatus(void)
++{
++    if (!mz.panel)
++        return;
++    char buf[96], best[16];
++    uint32_t secs = mzTime() / 1000, b = mz.best[mz.level];
++    mz.shownSecs = secs;
++    if (b)
++        lv_snprintf(best, sizeof(best), "%u:%02u", (unsigned)(b / 60), (unsigned)(b % 60));
++    else
++        lv_snprintf(best, sizeof(best), "-");
++    lv_snprintf(buf, sizeof(buf), _("Time\n%u:%02u\nBest\n%s\n%u steps%s"), (unsigned)(secs / 60), (unsigned)(secs % 60), best,
++                (unsigned)mz.steps, !mz.solved ? "" : mz.newBest ? _("\nBest time!") : _("\nSolved!"));
++    lv_label_set_text(mz.status, buf);
++}
++
++// a new maze of a size: from a square the way is dug to a neighbour not yet reached, any of them, and from
++// there on; where none is left it goes back to the last square that still has one. So every square is reached
++// and there is one way between any two
++static void mzNewGame(int level)
++{
++    static const int8_t dx[4] = {0, 1, 0, -1}, dy[4] = {-1, 0, 1, 0};
++    int cols, rows;
++    mzFit(level, cols, rows);
++    mz.level = level;
++    mz.cols = cols;
++    mz.rows = rows;
++    memset(mz.cell, 0, sizeof(mz.cell));
++    int top = 0, x = mzRandom(cols), y = mzRandom(rows);
++    mz.cell[y][x] |= mzSeen;
++    mz.list[top++] = y * mzMax + x;
++    while (top) {
++        x = mz.list[top - 1] % mzMax, y = mz.list[top - 1] / mzMax;
++        int dirs[4], n = 0;
++        for (int d = 0; d < 4; d++) {
++            int nx = x + dx[d], ny = y + dy[d];
++            if (nx >= 0 && nx < cols && ny >= 0 && ny < rows && !(mz.cell[ny][nx] & mzSeen))
++                dirs[n++] = d;
++        }
++        if (!n) {
++            top--;
++            continue;
++        }
++        int d = dirs[mzRandom(n)], nx = x + dx[d], ny = y + dy[d];
++        if (d == 0)
++            mz.cell[ny][nx] |= mzSouth;
++        else if (d == 1)
++            mz.cell[y][x] |= mzEast;
++        else if (d == 2)
++            mz.cell[y][x] |= mzSouth;
++        else
++            mz.cell[ny][nx] |= mzEast;
++        mz.cell[ny][nx] |= mzSeen;
++        mz.list[top++] = ny * mzMax + nx;
++    }
++    mz.px = mz.py = 0;
++    mz.cell[0][0] |= mzTrail;
++    mz.running = mz.solved = mz.helped = mz.newBest = false;
++    mz.elapsedMs = mz.steps = 0;
++    mz.hintTicks = 0;
++    saveMz(); // the size is kept
++}
++
++// one move: on along the passage until it bends, forks or ends, or the flag is reached
++static void mzMove(int dir)
++{
++    static const int8_t dx[4] = {0, 1, 0, -1}, dy[4] = {-1, 0, 1, 0};
++    if (mz.solved || !mz.cols || !mzOpen(mz.px, mz.py, dir))
++        return;
++    if (!mz.running) {
++        mz.running = true;
++        mz.startTick = lv_tick_get();
++    }
++    for (;;) {
++        mz.px += dx[dir];
++        mz.py += dy[dir];
++        mz.steps++;
++        mz.cell[mz.py][mz.px] |= mzTrail;
++        if (mz.px == mz.cols - 1 && mz.py == mz.rows - 1) {
++            mz.elapsedMs = mzTime();
++            mz.running = false;
++            mz.solved = true;
++            uint32_t secs = std::max((uint32_t)1, mz.elapsedMs / 1000);
++            if (!mz.helped && (!mz.best[mz.level] || secs < mz.best[mz.level])) {
++                mz.best[mz.level] = secs;
++                mz.newBest = true;
++                saveMz();
++            }
++            break;
++        }
++        int ways = 0;
++        for (int d = 0; d < 4; d++)
++            ways += mzOpen(mz.px, mz.py, d);
++        if (ways != 2 || !mzOpen(mz.px, mz.py, dir))
++            break;
++    }
++    mzShowStatus();
++    lv_obj_invalidate(mz.field);
++}
++
++// shows the way from where you are to the flag for a moment; the time of this maze then does not count
++static void mzShowHint(void)
++{
++    static const int8_t dx[4] = {0, 1, 0, -1}, dy[4] = {-1, 0, 1, 0};
++    if (mz.solved || !mz.cols)
++        return;
++    for (int y = 0; y < mz.rows; y++)
++        for (int x = 0; x < mz.cols; x++)
++            mz.cell[y][x] &= ~(mzRoute | mzSeen);
++    // from the flag outwards, so that from every square reached the next one towards the flag is known
++    int head = 0, tail = 0, goal = (mz.rows - 1) * mzMax + mz.cols - 1, here = mz.py * mzMax + mz.px;
++    mz.cell[mz.rows - 1][mz.cols - 1] |= mzSeen;
++    mz.list[tail++] = goal;
++    while (head < tail && mz.list[head] != here) {
++        int x = mz.list[head] % mzMax, y = mz.list[head] / mzMax;
++        head++;
++        for (int d = 0; d < 4; d++) {
++            int nx = x + dx[d], ny = y + dy[d];
++            if (!mzOpen(x, y, d) || (mz.cell[ny][nx] & mzSeen))
++                continue;
++            mz.cell[ny][nx] |= mzSeen;
++            mz.from[ny * mzMax + nx] = y * mzMax + x;
++            mz.list[tail++] = ny * mzMax + nx;
++        }
++    }
++    if (!(mz.cell[mz.py][mz.px] & mzSeen))
++        return;
++    for (int at = here; at != goal;) {
++        at = mz.from[at];
++        mz.cell[at / mzMax][at % mzMax] |= mzRoute;
++    }
++    mz.helped = true;
++    mz.hintTicks = 2500 / mzTickMs;
++    lv_obj_invalidate(mz.field);
++}
++
++static void mzTick(lv_timer_t *timer)
++{
++    if (mz.hintTicks && --mz.hintTicks == 0) {
++        for (int y = 0; y < mz.rows; y++)
++            for (int x = 0; x < mz.cols; x++)
++                mz.cell[y][x] &= ~mzRoute;
++        lv_obj_invalidate(mz.field);
++    }
++    if (mz.running && mzTime() / 1000 != mz.shownSecs)
++        mzShowStatus();
++}
++
++/**
++ * @brief draws the maze: the walls, a dot on every square walked over, the hint's way while it shows, the flag
++ *        at the bottom right and you. Only the part that has to be drawn anew
++ */
++static void mzDrawField(lv_event_t *e)
++{
++    if (!mz.cols)
++        return;
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(mz.field, &a);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff101828);
++    lv_draw_rect(layer, &rect, &a);
++    lv_area_t clip = layer->_clip_area;
++    int32_t s = mz.size, t = mz.line;
++    int c0 = std::max((int32_t)0, (clip.x1 - a.x1) / s - 1), c1 = std::min((int32_t)mz.cols - 1, (clip.x2 - a.x1) / s + 1);
++    int r0 = std::max((int32_t)0, (clip.y1 - a.y1) / s - 1), r1 = std::min((int32_t)mz.rows - 1, (clip.y2 - a.y1) / s + 1);
++    if (c0 > c1 || r0 > r1)
++        return;
++    // the marks in the squares
++    for (int r = r0; r <= r1; r++)
++        for (int c = c0; c <= c1; c++) {
++            uint8_t bits = mz.cell[r][c];
++            if (!(bits & (mzTrail | mzRoute)))
++                continue;
++            int32_t inner = s - t, d = (bits & mzRoute) ? std::max((int32_t)2, inner / 2) : std::max((int32_t)2, inner / 4);
++            int32_t x = a.x1 + c * s + t + (inner - d) / 2, y = a.y1 + r * s + t + (inner - d) / 2;
++            rect.bg_color = lv_color_hex((bits & mzRoute) ? 0xfff09030 : 0xff4c78b8);
++            rect.radius = LV_RADIUS_CIRCLE;
++            lv_area_t dot = {x, y, x + d - 1, y + d - 1};
++            lv_draw_rect(layer, &rect, &dot);
++        }
++    // the flag: a green square at the bottom right
++    {
++        int32_t inner = s - t, m = inner >= 8 ? 2 : 1;
++        int32_t x = a.x1 + (mz.cols - 1) * s + t, y = a.y1 + (mz.rows - 1) * s + t;
++        rect.bg_color = lv_color_hex(0xff44c466);
++        rect.radius = inner >= 8 ? 2 : 0;
++        lv_area_t flag = {x + m, y + m, x + inner - 1 - m, y + inner - 1 - m};
++        lv_draw_rect(layer, &rect, &flag);
++    }
++    // you
++    {
++        int32_t inner = s - t, m = inner >= 8 ? 2 : 0;
++        int32_t x = a.x1 + mz.px * s + t, y = a.y1 + mz.py * s + t;
++        rect.bg_color = lv_color_hex(0xfff0c830);
++        rect.radius = LV_RADIUS_CIRCLE;
++        lv_area_t you = {x + m, y + m, x + inner - 1 - m, y + inner - 1 - m};
++        lv_draw_rect(layer, &rect, &you);
++    }
++    // the walls: along every line between the rows and between the columns, each run of them as one piece
++    rect.bg_color = lv_color_hex(0xffc8d0dc);
++    rect.radius = 0;
++    for (int r = r0; r <= r1 + 1; r++) { // the line above row r
++        int start = -1;
++        for (int c = c0; c <= c1 + 1; c++) {
++            bool wall = c <= c1 && (r == 0 || r == mz.rows || !(mz.cell[r - 1][c] & mzSouth));
++            if (wall && start < 0)
++                start = c;
++            if (!wall && start >= 0) {
++                lv_area_t w = {a.x1 + start * s, a.y1 + r * s, a.x1 + c * s + t - 1, a.y1 + r * s + t - 1};
++                lv_draw_rect(layer, &rect, &w);
++                start = -1;
++            }
++        }
++    }
++    for (int c = c0; c <= c1 + 1; c++) { // the line left of column c
++        int start = -1;
++        for (int r = r0; r <= r1 + 1; r++) {
++            bool wall = r <= r1 && (c == 0 || c == mz.cols || !(mz.cell[r][c - 1] & mzEast));
++            if (wall && start < 0)
++                start = r;
++            if (!wall && start >= 0) {
++                lv_area_t w = {a.x1 + c * s, a.y1 + start * s, a.x1 + c * s + t - 1, a.y1 + r * s + t - 1};
++                lv_draw_rect(layer, &rect, &w);
++                start = -1;
++            }
++        }
++    }
++}
++
++static void closeMz(void)
++{
++    if (mz.running) { // the time stands still while the game is closed
++        mz.elapsedMs = mzTime();
++        mz.running = false;
++    }
++    lv_timer_pause(mz.timer);
++    lv_obj_set_hidden(mz.panel, true);
++    lv_group_focus_obj(mzTile);
++}
++
++// shows the panel with the game, the maze in the middle of its room
++static void showMz(void)
++{
++    constexpr int32_t gap = 4;
++    mz.size = mzCellPx[mz.level];
++    mz.line = mz.size > 10 ? 2 : 1;
++    int32_t fw = mz.cols * mz.size + mz.line, fh = mz.rows * mz.size + mz.line;
++    lv_obj_set_size(mz.field, fw, fh);
++    lv_obj_set_pos(mz.field, gap + (mz.roomW - fw) / 2, gap + (mz.roomH - fh) / 2);
++    lv_obj_set_hidden(mz.panel, false);
++    lv_obj_move_foreground(mz.panel);
++    if (!mz.solved && mz.steps && !mz.running) { // the time goes on
++        mz.running = true;
++        mz.startTick = lv_tick_get();
++    }
++    lv_timer_resume(mz.timer);
++    mzShowStatus();
++    lv_obj_invalidate(mz.field);
++    lv_group_focus_obj(mz.field);
++}
++
++// a new maze: how large; with a maze not yet solved, that one can be continued
++static void mzAsk(lv_obj_t *back)
++{
++    static const char *names[mzSizes] = {"Small", "Medium", "Large", "Huge"};
++    bool withContinue = mz.cols && !mz.solved && mz.steps;
++    std::vector<std::string> answers;
++    if (withContinue)
++        answers.push_back(_("Continue this maze"));
++    for (int i = 0; i < mzSizes; i++) {
++        int cols, rows;
++        mzFit(i, cols, rows);
++        char buf[40];
++        lv_snprintf(buf, sizeof(buf), "%s (%d x %d)", _(names[i]), cols, rows);
++        answers.push_back(buf);
++    }
++    showChoice(_("Maze"), withContinue ? _("Continue, or a new maze?") : _("How large a maze?"), answers,
++               withContinue ? 0 : mz.level + 0, [withContinue](int answer) {
++                   if (answer < 0)
++                       return;
++                   if (!(withContinue && answer == 0))
++                       mzNewGame(answer - withContinue);
++                   showMz();
++               }, back);
++}
++
++/**
++ * @brief keys: the arrows (trackball, W A S D, H J K L) walk; T shows a hint, N asks for a new maze, Esc
++ *        closes. When the maze is solved Space or Enter (the trackball press) makes a new one of the same
++ *        size. The trackball to the right against the right side, or any way when the maze is solved, goes to
++ *        the buttons; on them the arrows go along them, Esc goes back
++ */
++static void mzKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    if (obj != mz.field && k && k < 0x80 && strchr("wasdtn", (int)k)) {
++        obj = mz.field;
++        lv_group_focus_obj(mz.field);
++    }
++    if (obj == mz.field) {
++        uint32_t arrow = gameArrow(key);
++        bool isArrow = arrow == LV_KEY_LEFT || arrow == LV_KEY_RIGHT || arrow == LV_KEY_UP || arrow == LV_KEY_DOWN;
++        if (isArrow) {
++            if (key == arrow && (mz.solved || (arrow == LV_KEY_RIGHT && mz.px == mz.cols - 1)))
++                lv_group_focus_obj(mz.close);
++            else
++                mzMove(arrow == LV_KEY_UP ? 0 : arrow == LV_KEY_RIGHT ? 1 : arrow == LV_KEY_DOWN ? 2 : 3);
++        } else if (k == 't') {
++            mzShowHint();
++        } else if (k == 'n') {
++            mzAsk(mz.field);
++        } else if (k == ' ' || key == LV_KEY_ENTER) {
++            if (mz.solved) {
++                mzNewGame(mz.level);
++                showMz();
++            }
++        } else if (key == LV_KEY_ESC) {
++            closeMz();
++        } else {
++            return;
++        }
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(mz.field);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        auto it = std::find(mz.chain.begin(), mz.chain.end(), obj);
++        if (it != mz.chain.end()) {
++            int32_t i = it - mz.chain.begin() + (key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++            if (i >= 0 && i < (int32_t)mz.chain.size())
++                lv_group_focus_obj(mz.chain[i]);
++        }
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *mzButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, mzKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++/**
++ * @brief the maze over the whole home panel: the maze on the left; on the right close, the time, the best time
++ *        and the steps, Hint and New
++ */
++static void createMz(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = mz.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_hidden(panel, true);
++
++    constexpr int32_t gap = 4, side = 66, b = 28;
++    mz.roomW = w - 3 * gap - side;
++    mz.roomH = h - 2 * gap;
++    lv_obj_t *field = mz.field = lv_obj_create(panel);
++    lv_obj_remove_style_all(field);
++    lv_obj_set_scrollable(field, false);
++    lv_obj_add_flag(field, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_LETTER_KEYS | LV_OBJ_FLAG_ARROW_KEYS));
++    lv_obj_add_event_cb(field, mzDrawField, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        field,
++        [](lv_event_t *e) {
++            // a touch walks towards it: the way that is further off, across or up and down (Enter comes as a key)
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER || !mz.cols)
++                return;
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(mz.field, &a);
++            int32_t dx = pt.x - (a.x1 + mz.px * mz.size + (mz.size + mz.line) / 2);
++            int32_t dy = pt.y - (a.y1 + mz.py * mz.size + (mz.size + mz.line) / 2);
++            int first = LV_ABS(dx) >= LV_ABS(dy) ? (dx > 0 ? 1 : 3) : (dy > 0 ? 2 : 0);
++            int second = LV_ABS(dx) >= LV_ABS(dy) ? (dy > 0 ? 2 : 0) : (dx > 0 ? 1 : 3);
++            // when that way is a wall, the other way of the touch
++            mzMove(mzOpen(mz.px, mz.py, first) ? first : second);
++        },
++        LV_EVENT_PRESSED, NULL);
++    lv_obj_add_event_cb(field, mzKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_group_add_obj(lv_group_get_default(), field);
++
++    int32_t x = w - gap - side;
++    mz.close = mzButton(panel, "X", x, gap, side, b, [](lv_event_t *e) { closeMz(); });
++    mz.status = lv_label_create(panel);
++    lv_obj_set_width(mz.status, side);
++    lv_label_set_long_mode(mz.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(mz.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(mz.status, x, gap + b + 4);
++    mz.hintButton = mzButton(panel, _("Hint"), x, h - 2 * (gap + b), side, b, [](lv_event_t *e) {
++        mzShowHint();
++        lv_group_focus_obj(mz.field);
++    });
++    mz.newGame = mzButton(panel, _("New"), x, h - gap - b, side, b, [](lv_event_t *e) { mzAsk(mz.field); });
++    mz.chain = {field, mz.close, mz.hintButton, mz.newGame};
++    mz.timer = lv_timer_create(mzTick, mzTickMs, NULL);
++    lv_timer_pause(mz.timer);
++}
++
++static void openMz(void)
++{
++    if (!mz.panel) {
++        createMz();
++        loadMz();
++    }
++    if (mz.cols && !mz.solved)
++        showMz(); // the maze that was going on
++    else
++        mzAsk(mzTile);
++}
++
++// the icon: a small maze, its outer wall open at the top left and the bottom right, in a 36 x 36 design
++static bool mzIconShape(float x, float y)
++{
++    // the walls as bars: x1, y1, x2, y2
++    static const float bars[][4] = {
++        {10, 4, 32, 6.4f},    {4, 4, 6.4f, 32},      {4, 29.6f, 26, 32},    {29.6f, 4, 32, 26},     // around
++        {10, 4, 12.4f, 14},   {10, 11.6f, 19, 14},   {16.5f, 17, 29.6f, 19.4f}, {16.5f, 17, 18.9f, 25}, // inside
++        {4, 17, 12, 19.4f},   {9.6f, 23, 12, 32},    {23, 6.4f, 25.4f, 12}, {23, 23.5f, 25.4f, 32},
++    };
++    for (auto &b : bars)
++        if (x >= b[0] && x < b[2] && y >= b[1] && y < b[3])
++            return true;
++    return false;
++}
++
++static void createMzTile(void)
++{
++    static lv_image_dsc_t icon;
++    mzTile = createAppTile(shapeIcon(icon, mzIconShape), _("Maze"), [](lv_event_t *e) { openMz(); });
++}
++
++#undef mz
++
+ // "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
+ // squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
+ // firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
+@@ -41926,6 +42495,7 @@
+     createSsTile();
+     createFkTile();
+     createBubTile();
++    createMzTile();
+     createBlocksTile();
+     createWarshipsTile();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
