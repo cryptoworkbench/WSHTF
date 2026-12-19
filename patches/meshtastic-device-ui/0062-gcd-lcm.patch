@@ -1,0 +1,263 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -40197,6 +40197,251 @@
+     });
+ }
+ 
++// "GCD" and "LCM": the greatest common divisor of two whole numbers a and b (the largest number that divides
++// both, found with the Euclidean algorithm, rsaGcd) and their least common multiple (the smallest number
++// both divide: a / gcd * b). Two apps laid out alike; the numbers go up to 19 digits, and the least common
++// multiple, which can be twice as long, is worked out in 128 bits
++
++static struct {
++    lv_obj_t *button; // the app tile
++    lv_obj_t *panel;
++    lv_obj_t *field[2]; // a, b
++    lv_obj_t *result;
++    lv_obj_t *keyboard;
++} gcdLcm[2]; // 0 GCD, 1 LCM
++
++// a * b in decimal, for a and b of up to 64 bits each
++static std::string gcdLcmProduct(uint64_t a, uint64_t b)
++{
++    // the product in four limbs of 32 bits, the lowest first
++    uint64_t al = a & 0xffffffff, ah = a >> 32, bl = b & 0xffffffff, bh = b >> 32;
++    uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
++    uint64_t mid = (ll >> 32) + (lh & 0xffffffff) + (hl & 0xffffffff);
++    uint64_t high = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
++    uint32_t limb[4] = {(uint32_t)ll, (uint32_t)mid, (uint32_t)high, (uint32_t)(high >> 32)};
++    // divided by ten again and again, the remainders are its digits from the last one on
++    std::string digits;
++    do {
++        uint64_t rest = 0;
++        for (int i = 3; i >= 0; i--) {
++            uint64_t part = (rest << 32) | limb[i];
++            limb[i] = (uint32_t)(part / 10);
++            rest = part % 10;
++        }
++        digits.insert(digits.begin(), (char)('0' + rest));
++    } while (limb[0] || limb[1] || limb[2] || limb[3]);
++    return digits;
++}
++
++static void hideGcdLcmKeyboard(int which)
++{
++    lv_obj_set_hidden(gcdLcm[which].keyboard, true);
++    lv_keyboard_set_textarea(gcdLcm[which].keyboard, NULL);
++}
++
++static void hideGcdKeyboard(void)
++{
++    hideGcdLcmKeyboard(0);
++}
++
++static void hideLcmKeyboard(void)
++{
++    hideGcdLcmKeyboard(1);
++}
++
++static void closeGcdLcm(int which)
++{
++    hideGcdLcmKeyboard(which);
++    lv_obj_set_hidden(gcdLcm[which].panel, true);
++    lv_group_focus_obj(gcdLcm[which].button);
++}
++
++static void updateGcdLcm(int which)
++{
++    const char *text[2];
++    for (int i = 0; i < 2; i++)
++        text[i] = lv_textarea_get_text(gcdLcm[which].field[i]);
++    std::string result;
++    if (*text[0] && *text[1]) {
++        uint64_t a = strtoull(text[0], nullptr, 10), b = strtoull(text[1], nullptr, 10);
++        uint64_t gcd = rsaGcd(a, b);
++        if (which == 0)
++            result = "= " + std::to_string(gcd);
++        else {
++            std::string digits = gcd ? gcdLcmProduct(a / gcd, b) : std::string("0"); // with a zero: 0
++            if (digits.size() > 24) // too long for a line: the label would put all of it on the next one
++                digits.insert(22, "\n");
++            result = "= " + digits;
++        }
++        if (which == 0 && gcd == 1)
++            result += std::string("\n") + _("a and b are coprime");
++    }
++    lv_label_set_text(gcdLcm[which].result, result.c_str());
++}
++
++static void gcdLcmFieldEvent(lv_event_t *e)
++{
++    int which = (int)(intptr_t)lv_event_get_user_data(e);
++    lv_obj_t *field = lv_event_get_target_obj(e);
++    int index = field == gcdLcm[which].field[1];
++    switch (lv_event_get_code(e)) {
++    case LV_EVENT_VALUE_CHANGED:
++        updateGcdLcm(which);
++        break;
++    case LV_EVENT_CLICKED:
++        // a tap opens the on-screen keyboard; Enter on the hardware keyboard clicks too
++        if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER) {
++            lv_keyboard_set_mode(gcdLcm[which].keyboard, LV_KEYBOARD_MODE_NUMBER);
++            lv_keyboard_set_textarea(gcdLcm[which].keyboard, field);
++            lv_obj_set_hidden(gcdLcm[which].keyboard, false);
++        }
++        break;
++    case LV_EVENT_READY: {
++        // Enter (or the on-screen keyboard's OK): the other field
++        lv_obj_t *next = gcdLcm[which].field[!index];
++        lv_group_focus_obj(next);
++        if (!lv_obj_is_hidden(gcdLcm[which].keyboard))
++            lv_keyboard_set_textarea(gcdLcm[which].keyboard, next);
++        break;
++    }
++    case LV_EVENT_KEY: {
++        uint32_t key = lv_event_get_key(e);
++        if (key == LV_KEY_ESC) {
++            closeGcdLcm(which);
++        } else {
++            // T-Deck letters with digits printed on them, as in the currency number fields
++            char digit = currencyKeyDigit(key);
++            if (digit && digit != '.')
++                lv_textarea_add_char(field, digit);
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++// the icons, in a 36 x 36 design: two rings that overlap; GCD has what they share filled in, LCM has all of
++// both filled in, with the edge of each still to be seen where they overlap
++static bool gcdIconShape(float x, float y)
++{
++    float d1 = std::hypot(x - 13, y - 18), d2 = std::hypot(x - 23, y - 18);
++    bool ring = (d1 <= 10 && d1 > 8.2f) || (d2 <= 10 && d2 > 8.2f);
++    return ring || (d1 <= 10 && d2 <= 10);
++}
++
++static bool lcmIconShape(float x, float y)
++{
++    float d1 = std::hypot(x - 13, y - 18), d2 = std::hypot(x - 23, y - 18);
++    if (d1 > 10 && d2 > 10)
++        return false;
++    bool edge = (d1 <= 10 && d1 > 8.6f && d2 <= 10) || (d2 <= 10 && d2 > 8.6f && d1 <= 10);
++    return !edge;
++}
++
++/**
++ * @brief GCD or LCM over the whole home panel, laid out as the multiplicative inverse: the name and close,
++ *        gcd( a , b ) or lcm( a , b ), the result below, and an on-screen keyboard
++ */
++static void createGcdLcm(int which)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = gcdLcm[which].panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 6, rowH = 30, row2 = gap + rowH + 8, row3 = row2 + rowH + 8;
++    lv_obj_t *title = lv_label_create(panel);
++    lv_label_set_text(title, which ? _("Least common multiple") : _("Greatest common divisor"));
++    lv_obj_set_pos(title, gap, gap + 7);
++    lv_obj_t *close = lv_btn_create(panel);
++    lv_obj_set_pos(close, w - gap - 40, gap);
++    lv_obj_set_size(close, 40, rowH);
++    lv_obj_set_style_bg_color(close, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(close, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(close, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(close, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_t *closeLabel = lv_label_create(close);
++    lv_label_set_text(closeLabel, "X");
++    lv_obj_center(closeLabel);
++    lv_obj_add_event_cb(
++        close, [](lv_event_t *e) { closeGcdLcm((int)(intptr_t)lv_event_get_user_data(e)); }, LV_EVENT_CLICKED,
++        (void *)(intptr_t)which);
++
++    // gcd( [a] , [b] )
++    constexpr int32_t nameW = 36, commaW = 12, endW = 10;
++    int32_t fieldW = (w - 2 * gap - nameW - commaW - endW) / 2;
++    static const char *placeholder[] = {"a", "b"};
++    auto text = [panel, row2](const char *s, int32_t x, int32_t width) {
++        lv_obj_t *label = lv_label_create(panel);
++        lv_label_set_text(label, s);
++        lv_obj_set_width(label, width);
++        lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_pos(label, x, row2 + 7);
++    };
++    int32_t x = gap;
++    text(which ? "lcm(" : "gcd(", x, nameW);
++    x += nameW;
++    for (int i = 0; i < 2; i++) {
++        lv_obj_t *field = gcdLcm[which].field[i] = lv_textarea_create(panel);
++        lv_textarea_set_one_line(field, true);
++        lv_textarea_set_max_length(field, 19);
++        lv_textarea_set_accepted_chars(field, "0123456789");
++        lv_textarea_set_placeholder_text(field, placeholder[i]);
++        lv_obj_set_pos(field, x, row2);
++        lv_obj_set_size(field, fieldW, rowH);
++        lv_obj_set_style_pad_ver(field, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_hor(field, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_scrollbar_mode(field, LV_SCROLLBAR_MODE_OFF);
++        lv_obj_add_event_cb(field, gcdLcmFieldEvent, LV_EVENT_ALL, (void *)(intptr_t)which);
++        x += fieldW;
++        text(i ? ")" : ",", x, i ? endW : commaW);
++        x += commaW;
++    }
++    lv_obj_t *result = gcdLcm[which].result = lv_label_create(panel);
++    lv_obj_set_pos(result, gap, row3);
++    lv_obj_set_width(result, w - 2 * gap);
++    lv_label_set_long_mode(result, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(result, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(result, "");
++
++    lv_obj_t *keyboard = gcdLcm[which].keyboard = lv_keyboard_create(panel);
++    lv_obj_set_size(keyboard, LV_PCT(100), h - row3 - 42);
++    lv_obj_align(keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
++    lv_keyboard_set_popovers(keyboard, false);
++    copyKeyboardStyle(keyboard);
++    hideKeyboardOnReady(keyboard, which ? hideLcmKeyboard : hideGcdKeyboard);
++    lv_obj_set_hidden(keyboard, true);
++    lv_obj_add_event_cb(
++        keyboard, [](lv_event_t *e) { hideGcdLcmKeyboard((int)(intptr_t)lv_event_get_user_data(e)); }, LV_EVENT_CANCEL,
++        (void *)(intptr_t)which);
++}
++
++static void openGcdLcm(int which)
++{
++    if (!gcdLcm[which].panel)
++        createGcdLcm(which);
++    lv_obj_set_hidden(gcdLcm[which].panel, false);
++    lv_obj_move_foreground(gcdLcm[which].panel);
++    lv_group_focus_obj(gcdLcm[which].field[0]);
++}
++
++static void createGcdLcmTiles(void)
++{
++    static lv_image_dsc_t gcdIcon, lcmIcon;
++    gcdLcm[0].button = createAppTile(shapeIcon(gcdIcon, gcdIconShape), _("GCD"), [](lv_event_t *) { openGcdLcm(0); });
++    gcdLcm[1].button = createAppTile(shapeIcon(lcmIcon, lcmIconShape), _("LCM"), [](lv_event_t *) { openGcdLcm(1); });
++}
++
+ // the utilities folder and its icon: a wrench from the bottom left to the top right, its open jaw at the top
+ static AppFolder utilitiesFolder;
+ static bool utilitiesIconShape(float x, float y)
+@@ -40271,6 +40516,7 @@
+     createTrigTile();
+     createModExpButton();
+     createModInvButton();
++    createGcdLcmTiles();
+     createUnitButton();
+     createCurrencyButton();
+     // the timer, the stopwatch and the alarm in a folder
