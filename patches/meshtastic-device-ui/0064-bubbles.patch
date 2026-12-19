@@ -1,0 +1,663 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -35845,6 +35845,651 @@
+ 
+ #undef fk
+ 
++// "Bubbles": rows of coloured bubbles hang from the top, each row half a bubble aside of the one above. From
++// the bottom you aim and shoot a bubble up; it bounces off the sides and sticks where it touches. Three or
++// more of one colour that touch burst, and whatever then hangs loose from the top falls, which counts
++// double. After a few shots that burst nothing a new row comes in at the top and pushes the others down.
++// Clear them all for the next level; the game is over when the bubbles reach the line above the shooter.
++// The best score is kept
++
++static const char *bubFile = "/prefs/uibubbles.dat";
++constexpr uint32_t bubTickMs = 30;
++constexpr int bubRows = 14, bubCols = 12, bubColors = 6, bubFxMax = 64;
++constexpr float bubAngleStep = 0.035f, bubAngleMax = 1.36f; // from straight up, in radians
++
++struct BubFx { // a bubble that bursts (it shrinks) or falls
++    float x, y, vy;
++    int8_t color;
++    uint8_t t; // ticks left, 0 none
++    bool fall;
++};
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct BubblesState {
++    int8_t cell[bubRows][bubCols]; // the colour of the bubble there, -1 none
++    uint8_t parity;                // which rows stand half a bubble to the right
++    float angle;
++    bool flying, over;
++    float x, y, vx, vy;            // the shot bubble
++    int8_t cur, next;
++    uint32_t score, best;
++    uint8_t level, misses;
++    BubFx fx[bubFxMax];
++    lv_timer_t *timer;             // paused while the game is closed
++    lv_obj_t *panel, *field, *status, *close, *newGame;
++    std::vector<lv_obj_t *> chain; // the focus order
++    int32_t R, rowH, W, H, limit;  // a bubble's radius, a row's height, the field, the first row that is too low
++};
++static lv_obj_t *bubTile; // the app tile
++static BubblesState *bubStatePtr;
++#define bub (psramState(bubStatePtr))
++
++// a whole number from lo to hi, different after every start
++static int bubRandom(int lo, int hi)
++{
++#ifdef ESP_PLATFORM
++    return lo + (int)(esp_random() % (uint32_t)(hi - lo + 1));
++#else
++    static std::random_device rd;
++    return lo + (int)(rd() % (uint32_t)(hi - lo + 1));
++#endif
++}
++
++static void loadBub(void)
++{
++    File file = fileSystem.open(bubFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        file.close();
++        unsigned best;
++        if (sscanf(head.c_str(), "%u", &best) == 1)
++            bub.best = best;
++    }
++}
++
++static void saveBub(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(bubFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", bubFile);
++        return;
++    }
++    char buf[16];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u\n", (unsigned)bub.best);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++static float bubX(int r, int c)
++{
++    return bub.R + c * 2 * bub.R + (((r + bub.parity) & 1) ? bub.R : 0);
++}
++
++static float bubY(int r)
++{
++    return bub.R + 1 + r * bub.rowH;
++}
++
++// the places that touch (r, c): beside it, and two in the row above and two in the row below
++static int bubNear(int r, int c, int8_t out[6][2])
++{
++    int shift = ((r + bub.parity) & 1) ? 0 : -1, n = 0;
++    const int8_t all[6][2] = {{(int8_t)r, (int8_t)(c - 1)},         {(int8_t)r, (int8_t)(c + 1)},
++                              {(int8_t)(r - 1), (int8_t)(c + shift)}, {(int8_t)(r - 1), (int8_t)(c + shift + 1)},
++                              {(int8_t)(r + 1), (int8_t)(c + shift)}, {(int8_t)(r + 1), (int8_t)(c + shift + 1)}};
++    for (auto &p : all)
++        if (p[0] >= 0 && p[0] < bubRows && p[1] >= 0 && p[1] < bubCols)
++            out[n][0] = p[0], out[n][1] = p[1], n++;
++    return n;
++}
++
++static int bubColorsNow(void)
++{
++    return std::min(bubColors, 4 + (int)bub.level);
++}
++
++// how many shots that burst nothing until a new row comes
++static int bubAllowed(void)
++{
++    return std::max(3, 6 - (int)bub.level / 2);
++}
++
++// a colour for the next bubble to shoot: one that is still up there
++static int8_t bubPick(void)
++{
++    bool there[bubColors] = {};
++    int kinds = 0;
++    for (int r = 0; r < bubRows; r++)
++        for (int c = 0; c < bubCols; c++)
++            if (bub.cell[r][c] >= 0 && !there[bub.cell[r][c]])
++                there[bub.cell[r][c]] = true, kinds++;
++    if (!kinds)
++        return bubRandom(0, bubColorsNow() - 1);
++    int pick = bubRandom(0, kinds - 1);
++    for (int i = 0; i < bubColors; i++)
++        if (there[i] && pick-- == 0)
++            return i;
++    return 0;
++}
++
++static void bubShowStatus(void)
++{
++    if (!bub.panel)
++        return;
++    char buf[96], level[24];
++    lv_snprintf(level, sizeof(level), _("Level %u"), (unsigned)bub.level);
++    lv_snprintf(buf, sizeof(buf), _("Score\n%u\nBest\n%u\n%s"), (unsigned)bub.score, (unsigned)bub.best,
++                bub.over ? _("Game over") : level);
++    lv_label_set_text(bub.status, buf);
++}
++
++// the rows of a level: more of them, and soon all the colours, as the levels go up
++static void bubFill(void)
++{
++    memset(bub.cell, -1, sizeof(bub.cell));
++    memset(bub.fx, 0, sizeof(bub.fx));
++    int rows = std::min(4 + (int)bub.level, 8);
++    for (int r = 0; r < rows; r++)
++        for (int c = 0; c < bubCols; c++)
++            bub.cell[r][c] = bubRandom(0, bubColorsNow() - 1);
++    bub.misses = 0;
++    bub.flying = false;
++    bub.cur = bubPick();
++    bub.next = bubPick();
++}
++
++static void resetBub(void)
++{
++    bub.level = 1;
++    bub.score = 0;
++    bub.over = false;
++    bub.angle = 0;
++    bub.parity = 0;
++    bubFill();
++    bubShowStatus();
++    if (bub.field)
++        lv_obj_invalidate(bub.field);
++}
++
++static void bubAddFx(int r, int c, bool fall)
++{
++    for (auto &f : bub.fx)
++        if (!f.t) {
++            f = {bubX(r, c), bubY(r), 0, bub.cell[r][c], (uint8_t)(fall ? 40 : 5), fall};
++            return;
++        }
++}
++
++// the bubbles that hang together with (r, c): of its colour only, or of any colour; how many
++static int bubGroup(int r, int c, bool sameColor, bool seen[bubRows][bubCols])
++{
++    uint8_t stack[bubRows * bubCols][2];
++    int top = 0, count = 0;
++    int8_t color = bub.cell[r][c];
++    if (seen[r][c])
++        return 0;
++    seen[r][c] = true;
++    stack[top][0] = r, stack[top][1] = c, top++;
++    while (top) {
++        top--;
++        int pr = stack[top][0], pc = stack[top][1];
++        count++;
++        int8_t near[6][2];
++        int n = bubNear(pr, pc, near);
++        for (int i = 0; i < n; i++) {
++            int nr = near[i][0], nc = near[i][1];
++            if (seen[nr][nc] || bub.cell[nr][nc] < 0 || (sameColor && bub.cell[nr][nc] != color))
++                continue;
++            seen[nr][nc] = true;
++            stack[top][0] = nr, stack[top][1] = nc, top++;
++        }
++    }
++    return count;
++}
++
++static void bubEnd(void)
++{
++    bub.over = true;
++    bub.flying = false;
++    if (bub.score > bub.best) {
++        bub.best = bub.score;
++        saveBub();
++    }
++}
++
++// a new row at the top: the others go down a row
++static void bubPushRow(void)
++{
++    for (int r = bubRows - 1; r > 0; r--)
++        memcpy(bub.cell[r], bub.cell[r - 1], sizeof(bub.cell[r]));
++    bub.parity ^= 1;
++    for (int c = 0; c < bubCols; c++)
++        bub.cell[0][c] = bubRandom(0, bubColorsNow() - 1);
++    bub.misses = 0;
++}
++
++// the shot bubble touches the top or a bubble at (x, y)
++static bool bubTouches(float x, float y)
++{
++    if (y <= bub.R + 1)
++        return true;
++    float reach = 2 * bub.R - 3;
++    int r0 = (int)((y - bub.R - 1) / bub.rowH);
++    for (int r = std::max(0, r0 - 1); r <= std::min(bubRows - 1, r0 + 2); r++)
++        for (int c = 0; c < bubCols; c++)
++            if (bub.cell[r][c] >= 0) {
++                float dx = bubX(r, c) - x, dy = bubY(r) - y;
++                if (dx * dx + dy * dy < reach * reach)
++                    return true;
++            }
++    return false;
++}
++
++// the shot bubble sticks: on the free place nearest to where it is; then what bursts, what falls, a new row
++// after too many shots that burst nothing, the next level when all are gone, and the end when they are too low
++static void bubLand(void)
++{
++    bub.flying = false;
++    int r0 = (int)lroundf((bub.y - bub.R - 1) / bub.rowH), br = -1, bc = -1;
++    float best = 1e9f;
++    for (int r = std::max(0, r0 - 2); r <= std::min(bubRows - 1, r0 + 2); r++)
++        for (int c = 0; c < bubCols; c++) {
++            if (bub.cell[r][c] >= 0)
++                continue;
++            float dx = bubX(r, c) - bub.x, dy = bubY(r) - bub.y, d = dx * dx + dy * dy;
++            if (d < best)
++                best = d, br = r, bc = c;
++        }
++    if (br < 0) {
++        bubEnd();
++        return;
++    }
++    bub.cell[br][bc] = bub.cur;
++    bool seen[bubRows][bubCols] = {};
++    if (bubGroup(br, bc, true, seen) >= 3) {
++        int burst = 0, fell = 0;
++        for (int r = 0; r < bubRows; r++)
++            for (int c = 0; c < bubCols; c++)
++                if (seen[r][c]) {
++                    bubAddFx(r, c, false);
++                    bub.cell[r][c] = -1;
++                    burst++;
++                }
++        // what still hangs from the top row stays, the rest falls
++        memset(seen, 0, sizeof(seen));
++        for (int c = 0; c < bubCols; c++)
++            if (bub.cell[0][c] >= 0)
++                bubGroup(0, c, false, seen);
++        for (int r = 0; r < bubRows; r++)
++            for (int c = 0; c < bubCols; c++)
++                if (bub.cell[r][c] >= 0 && !seen[r][c]) {
++                    bubAddFx(r, c, true);
++                    bub.cell[r][c] = -1;
++                    fell++;
++                }
++        bub.score += 10 * burst + 20 * fell;
++    } else if (++bub.misses >= bubAllowed()) {
++        bubPushRow();
++    }
++    bool any = false, low = false;
++    for (int r = 0; r < bubRows; r++)
++        for (int c = 0; c < bubCols; c++)
++            if (bub.cell[r][c] >= 0) {
++                any = true;
++                low = low || r >= bub.limit;
++            }
++    if (!any) { // all gone: the next level
++        bub.score += 100 * bub.level;
++        if (bub.level < 99)
++            bub.level++;
++        bub.parity = 0;
++        BubFx keep[bubFxMax];
++        memcpy(keep, bub.fx, sizeof(keep));
++        bubFill();
++        memcpy(bub.fx, keep, sizeof(keep)); // the last ones still fall
++    } else if (low) {
++        bubEnd();
++    } else {
++        bub.cur = bub.next;
++        bub.next = bubPick();
++        bool seenColor = false;
++        for (int r = 0; r < bubRows && !seenColor; r++)
++            for (int c = 0; c < bubCols; c++)
++                if (bub.cell[r][c] == bub.cur)
++                    seenColor = true;
++        if (!seenColor) // its colour is gone from up there
++            bub.cur = bubPick();
++    }
++    bubShowStatus();
++}
++
++static void bubShooter(float &x, float &y)
++{
++    x = bub.W / 2.0f;
++    y = bub.H - bub.R - 4;
++}
++
++static void bubFire(void)
++{
++    if (bub.flying || bub.over) // after the end only N or New starts again
++        return;
++    constexpr float speed = 4; // a part of a tick's way
++    bubShooter(bub.x, bub.y);
++    bub.vx = speed * sinf(bub.angle);
++    bub.vy = -speed * cosf(bub.angle);
++    bub.flying = true;
++}
++
++static void bubAim(float angle)
++{
++    bub.angle = std::min(bubAngleMax, std::max(-bubAngleMax, angle));
++    lv_obj_invalidate(bub.field);
++}
++
++static void bubTick(lv_timer_t *timer)
++{
++    bool moving = bub.flying;
++    for (int part = 0; part < 3 && bub.flying; part++) {
++        bub.x += bub.vx;
++        bub.y += bub.vy;
++        if (bub.x < bub.R) {
++            bub.x = 2 * bub.R - bub.x;
++            bub.vx = -bub.vx;
++        } else if (bub.x > bub.W - bub.R) {
++            bub.x = 2 * (bub.W - bub.R) - bub.x;
++            bub.vx = -bub.vx;
++        }
++        if (bubTouches(bub.x, bub.y))
++            bubLand();
++    }
++    for (auto &f : bub.fx)
++        if (f.t) {
++            moving = true;
++            f.t--;
++            if (f.fall) {
++                f.vy += 0.8f;
++                f.y += f.vy;
++                if (f.y > bub.H + bub.R)
++                    f.t = 0;
++            }
++        }
++    if (moving)
++        lv_obj_invalidate(bub.field);
++}
++
++static void bubDisc(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, float x, float y, float r, uint32_t color)
++{
++    rect->bg_color = lv_color_hex(color);
++    rect->radius = LV_RADIUS_CIRCLE;
++    lv_area_t a = {(int32_t)lroundf(x - r), (int32_t)lroundf(y - r), (int32_t)lroundf(x + r) - 1, (int32_t)lroundf(y + r) - 1};
++    lv_draw_rect(layer, rect, &a);
++}
++
++static void bubDrawBubble(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, float x, float y, float r, int color)
++{
++    static const uint32_t colors[bubColors] = {0xffe84444, 0xfff0c830, 0xff44c466, 0xff3c8cf0, 0xffb466e4, 0xffe8ecf0};
++    bubDisc(layer, rect, x, y, r, colors[color]);
++    if (r >= 4)
++        bubDisc(layer, rect, x - r * 0.35f, y - r * 0.35f, r * 0.25f, 0xffffffff); // the light on it
++}
++
++/**
++ * @brief draws the field: the hanging bubbles, those that burst or fall, the line they may not reach, the dots
++ *        of the aim, the bubble to shoot with the next one beside it, and a dot for each shot left before a
++ *        new row comes
++ */
++static void bubDrawField(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(bub.field, &a);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff101828);
++    rect.radius = 3;
++    lv_draw_rect(layer, &rect, &a);
++    lv_area_t clip = layer->_clip_area, inside;
++    if (!lv_area_intersect(&inside, &clip, &a))
++        return;
++    layer->_clip_area = inside;
++    float ox = a.x1, oy = a.y1;
++    // the line: dashes just under the lowest row that is still allowed
++    int32_t lineY = a.y1 + (int32_t)bubY(bub.limit) - bub.R;
++    rect.radius = 0;
++    rect.bg_color = lv_color_hex(0xff8a3434);
++    for (int32_t x = a.x1 + 2; x < a.x2; x += 8) {
++        lv_area_t dash = {x, lineY, x + 3, lineY};
++        lv_draw_rect(layer, &rect, &dash);
++    }
++    for (int r = 0; r < bubRows; r++)
++        for (int c = 0; c < bubCols; c++)
++            if (bub.cell[r][c] >= 0)
++                bubDrawBubble(layer, &rect, ox + bubX(r, c), oy + bubY(r), bub.R, bub.cell[r][c]);
++    for (auto &f : bub.fx)
++        if (f.t)
++            bubDrawBubble(layer, &rect, ox + f.x, oy + f.y, f.fall ? bub.R : bub.R * f.t / 5.0f, f.color);
++    float sx, sy;
++    bubShooter(sx, sy);
++    if (!bub.over) {
++        if (!bub.flying) { // the aim: dots along the way, off the sides, up to the first bubble
++            float x = sx, y = sy, vx = 9 * sinf(bub.angle), vy = -9 * cosf(bub.angle);
++            for (int i = 0; i < 16; i++) {
++                x += vx, y += vy;
++                if (x < bub.R)
++                    x = 2 * bub.R - x, vx = -vx;
++                else if (x > bub.W - bub.R)
++                    x = 2 * (bub.W - bub.R) - x, vx = -vx;
++                if (bubTouches(x, y))
++                    break;
++                if (i)
++                    bubDisc(layer, &rect, ox + x, oy + y, 1.5f, 0xff8090a0);
++            }
++        }
++        bubDrawBubble(layer, &rect, ox + (bub.flying ? bub.x : sx), oy + (bub.flying ? bub.y : sy), bub.R, bub.cur);
++        bubDrawBubble(layer, &rect, ox + sx - 5 * bub.R, oy + sy + 2, bub.R * 0.6f, bub.next);
++        for (int i = 0; i < bubAllowed() - bub.misses; i++)
++            bubDisc(layer, &rect, ox + sx + 4 * bub.R + i * 7, oy + sy + 3, 2, 0xff8090a0);
++    }
++    layer->_clip_area = clip;
++}
++
++static void closeBub(void)
++{
++    lv_timer_pause(bub.timer);
++    lv_obj_set_hidden(bub.panel, true);
++    lv_group_focus_obj(bubTile);
++}
++
++/**
++ * @brief keys: left and right (trackball, A D, H L) aim; Space, Enter (the trackball press), W or up shoot; C
++ *        swaps the bubble with the next one; N starts again (after the end only N or New does); down goes to the buttons, Esc closes. On
++ *        the buttons the arrows go along them, Esc goes back
++ */
++static void bubKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    if (obj != bub.field && k && k < 0x80 && strchr("wadcn ", (int)k)) {
++        obj = bub.field;
++        lv_group_focus_obj(bub.field);
++    }
++    if (obj == bub.field) {
++        uint32_t arrow = gameArrow(key);
++        if (arrow == LV_KEY_LEFT || arrow == LV_KEY_RIGHT) {
++            if (!bub.over)
++                bubAim(bub.angle + (arrow == LV_KEY_RIGHT ? bubAngleStep : -bubAngleStep));
++        } else if (k == ' ' || key == LV_KEY_ENTER || arrow == LV_KEY_UP) {
++            bubFire();
++            lv_obj_invalidate(bub.field);
++        } else if (k == 'c') {
++            if (!bub.flying && !bub.over)
++                std::swap(bub.cur, bub.next);
++            lv_obj_invalidate(bub.field);
++        } else if (k == 'n') {
++            resetBub();
++        } else if (key == LV_KEY_DOWN) {
++            lv_group_focus_obj(bub.close);
++        } else if (key == LV_KEY_ESC) {
++            closeBub();
++        } else {
++            return;
++        }
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(bub.field);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        auto it = std::find(bub.chain.begin(), bub.chain.end(), obj);
++        if (it != bub.chain.end()) {
++            int32_t i = it - bub.chain.begin() + (key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++            if (i >= 0 && i < (int32_t)bub.chain.size())
++                lv_group_focus_obj(bub.chain[i]);
++        }
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *bubButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, bubKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++/**
++ * @brief Bubbles over the whole home panel: the field on the left; on the right close, the score, the keys and
++ *        New
++ */
++static void createBub(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = bub.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, side = 66, b = 28;
++    // twelve bubbles and a half across
++    bub.R = std::min((int32_t)8, (w - 3 * gap - side) / (2 * bubCols + 1));
++    bub.rowH = bub.R * 7 / 4;
++    bub.W = bub.R * (2 * bubCols + 1);
++    bub.H = h - 2 * gap;
++    bub.limit = std::min((int32_t)(bubRows - 2), (bub.H - 5 * bub.R) / bub.rowH);
++    lv_obj_t *field = bub.field = lv_obj_create(panel);
++    lv_obj_remove_style_all(field);
++    lv_obj_set_pos(field, gap + (w - 3 * gap - side - bub.W) / 2, gap);
++    lv_obj_set_size(field, bub.W, bub.H);
++    lv_obj_set_scrollable(field, false);
++    lv_obj_add_flag(field, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_LETTER_KEYS | LV_OBJ_FLAG_ARROW_KEYS));
++    lv_obj_add_event_cb(field, bubDrawField, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        field,
++        [](lv_event_t *e) {
++            // a touch above the shooter aims there and shoots (Enter comes as a key)
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++                return;
++            if (!bub.over && !bub.flying) {
++                lv_point_t pt;
++                lv_indev_get_point(indev, &pt);
++                lv_area_t a;
++                lv_obj_get_coords(bub.field, &a);
++                float sx, sy;
++                bubShooter(sx, sy);
++                float dx = pt.x - a.x1 - sx, dy = sy - (pt.y - a.y1);
++                if (dy < bub.R)
++                    return;
++                bubAim(atan2f(dx, dy));
++            }
++            bubFire();
++            lv_obj_invalidate(bub.field);
++        },
++        LV_EVENT_PRESSED, NULL);
++    lv_obj_add_event_cb(field, bubKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_group_add_obj(lv_group_get_default(), field);
++
++    int32_t x = w - gap - side;
++    bub.close = bubButton(panel, "X", x, gap, side, b, [](lv_event_t *e) { closeBub(); });
++    bub.status = lv_label_create(panel);
++    lv_obj_set_width(bub.status, side);
++    lv_label_set_long_mode(bub.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(bub.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(bub.status, x, gap + b + 4);
++    lv_obj_t *help = lv_label_create(panel);
++    lv_obj_set_width(help, side);
++    lv_label_set_long_mode(help, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(help, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(help, lv_color_hex(0xff9aa3ad), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(help, _("A D: aim\nW: shoot\nC: swap"));
++    lv_obj_set_pos(help, x, h - gap - b - 50);
++    bub.newGame = bubButton(panel, _("New"), x, h - gap - b, side, b, [](lv_event_t *e) {
++        resetBub();
++        lv_group_focus_obj(bub.field);
++    });
++    bub.chain = {field, bub.close, bub.newGame};
++    loadBub();
++    resetBub();
++    bub.timer = lv_timer_create(bubTick, bubTickMs, NULL);
++    lv_timer_pause(bub.timer);
++}
++
++static void openBub(void)
++{
++    if (!bub.panel)
++        createBub();
++    lv_obj_set_hidden(bub.panel, false);
++    lv_obj_move_foreground(bub.panel);
++    lv_timer_resume(bub.timer);
++    bubShowStatus();
++    lv_group_focus_obj(bub.field);
++}
++
++// the icon: three bubbles that touch above, and one below on its way up to them, in a 36 x 36 design
++static bool bubIconShape(float x, float y)
++{
++    static const float at[4][2] = {{9, 9}, {18, 9}, {27, 9}, {18, 28}};
++    for (auto &p : at) {
++        float d = std::hypot(x - p[0], y - p[1]);
++        if (d < 4.2f)
++            return std::hypot(x - p[0] + 1.4f, y - p[1] + 1.4f) > 1.1f; // the light on it left open
++    }
++    // two short dashes between the one below and the others
++    return std::fabs(x - 18) < 0.9f && ((y >= 15.5f && y < 18) || (y >= 20 && y < 22.5f));
++}
++
++static void createBubTile(void)
++{
++    static lv_image_dsc_t icon;
++    bubTile = createAppTile(shapeIcon(icon, bubIconShape), _("Bubbles"), [](lv_event_t *e) { openBub(); });
++}
++
++#undef bub
++
+ // "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
+ // squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
+ // firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
+@@ -41280,6 +41925,7 @@
+     createPzlTile();
+     createSsTile();
+     createFkTile();
++    createBubTile();
+     createBlocksTile();
+     createWarshipsTile();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
