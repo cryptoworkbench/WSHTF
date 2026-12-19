@@ -1,0 +1,701 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -37059,6 +37059,689 @@
+ 
+ #undef mz
+ 
++// "Track runner": you run along three railway tracks, seen from behind, and the way comes at you faster and
++// faster. Step to the track beside you to pass a wagon, jump over a low barrier, duck under a high one, and
++// pick up the coins. Running into anything ends the run. The score is the metres run and ten for every coin;
++// the best score is saved
++
++static const char *rnFile = "/prefs/uitrackrunner.dat";
++constexpr uint32_t rnTickMs = 33;
++constexpr int rnMaxThings = 64;
++constexpr float rnEye = 8.0f;       // metres behind the picture: something this far ahead shows at half its size
++constexpr float rnFar = 70.0f;      // how far ahead things show
++constexpr float rnWagonLen = 6.0f;  // metres
++constexpr float rnJumpS = 0.55f, rnDuckS = 0.6f; // how long a jump and a duck last, in seconds
++constexpr float rnJumpPx = 34.0f;   // how high a jump goes
++
++// what stands on a track
++enum : uint8_t { rnCoin, rnLow, rnHigh, rnWagon };
++
++struct RnThing {
++    uint8_t type, lane, tint;
++    float pos; // metres from the start of the run, its near side
++};
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct TrackRunnerState {
++    RnThing thing[rnMaxThings]; // in the order they come, the nearest first
++    int count;
++    float dist, speed;          // metres run, metres a second
++    float nextRow, lastEnd;     // where the next row of things comes, where the last one ended
++    float lanePos;              // 0 left to 2 right, gliding to the lane
++    int8_t lane;
++    float jumpT, duckT;         // seconds into a jump (below 0: none), seconds of ducking left
++    float runS;                 // seconds run
++    uint32_t coins, best, shownScore;
++    uint8_t phase;              // 0 ready, 1 running, 2 paused, 3 over
++    uint32_t overMs;            // since the crash: a key only starts again after a moment
++    uint32_t lastTick;
++    lv_timer_t *timer;          // paused while the game is closed
++    lv_obj_t *panel, *field, *status, *close, *startButton;
++    std::vector<lv_obj_t *> chain; // the focus order
++    int32_t fw, fh, horizon, ground, laneW;
++};
++static lv_obj_t *rnTile; // the app tile
++static TrackRunnerState *rnStatePtr;
++#define rn (psramState(rnStatePtr))
++
++// a whole number from 0 to below n, different after every start
++static uint32_t rnRandom(uint32_t n)
++{
++#ifdef ESP_PLATFORM
++    return esp_random() % n;
++#else
++    static std::random_device rd;
++    return rd() % n;
++#endif
++}
++
++static void loadRn(void)
++{
++    File file = fileSystem.open(rnFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        file.close();
++        unsigned best;
++        if (sscanf(head.c_str(), "%u", &best) == 1)
++            rn.best = best;
++    }
++}
++
++static void saveRn(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(rnFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", rnFile);
++        return;
++    }
++    char buf[16];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u\n", (unsigned)rn.best);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++static uint32_t rnScore(void)
++{
++    return (uint32_t)rn.dist + 10 * rn.coins;
++}
++
++// how high the runner is off the ground, in pixels
++static float rnJumpH(void)
++{
++    if (rn.jumpT < 0)
++        return 0;
++    float t = rn.jumpT / rnJumpS;
++    return 4 * rnJumpPx * t * (1 - t);
++}
++
++static void rnAdd(uint8_t type, uint8_t lane, float pos)
++{
++    if (rn.count < rnMaxThings)
++        rn.thing[rn.count++] = {type, lane, (uint8_t)rnRandom(3), pos};
++}
++
++// the next row across the tracks: one to three things, never a wagon on every track, and often coins on the
++// way to it, on a track that has no wagon
++static void rnAddRow(void)
++{
++    float at = rn.nextRow;
++    uint32_t roll = rnRandom(100);
++    int n = rn.dist < 150 ? (roll < 60 ? 1 : 2) : (roll < 35 ? 1 : roll < 82 ? 2 : 3);
++    uint8_t lanes[3] = {0, 1, 2}, kind[3] = {rnCoin, rnCoin, rnCoin}; // rnCoin here: nothing on that track
++    for (int i = 2; i > 0; i--)
++        std::swap(lanes[i], lanes[rnRandom(i + 1)]);
++    int wagons = 0;
++    for (int i = 0; i < n; i++) {
++        uint32_t r = rnRandom(10);
++        uint8_t type = r < 4 ? rnWagon : r < 7 ? rnLow : rnHigh;
++        if (type == rnWagon && wagons == 2)
++            type = rnLow;
++        wagons += type == rnWagon;
++        kind[lanes[i]] = type;
++    }
++    if (rnRandom(10) < 6 && at - 7 > rn.lastEnd + 2) {
++        uint8_t lane = lanes[2]; // a free track when there is one
++        if (kind[lane] == rnWagon)
++            lane = kind[lanes[1]] == rnWagon ? lanes[0] : lanes[1];
++        for (int i = 3; i >= 1; i--)
++            rnAdd(rnCoin, lane, at - 1 - 2 * i);
++    }
++    for (int l = 0; l < 3; l++)
++        if (kind[l] != rnCoin)
++            rnAdd(kind[l], l, at);
++    rn.lastEnd = at + (wagons ? rnWagonLen : 0);
++    // the next one: about a second on, more room the faster the run
++    rn.nextRow = rn.lastEnd + std::max(9.0f, rn.speed * (0.8f + rnRandom(50) / 100.0f));
++}
++
++static void resetRn(void)
++{
++    rn.count = 0;
++    rn.dist = 0;
++    rn.speed = 9;
++    rn.nextRow = 34;
++    rn.lastEnd = 0;
++    rn.lane = 1;
++    rn.lanePos = 1;
++    rn.jumpT = -1;
++    rn.duckT = 0;
++    rn.runS = 0;
++    rn.coins = 0;
++    rn.phase = 0;
++    while (rn.nextRow < rn.dist + rnFar)
++        rnAddRow();
++    if (rn.field)
++        lv_obj_invalidate(rn.field);
++}
++
++static void rnShowStatus(void)
++{
++    if (!rn.panel)
++        return;
++    static const char *phaseNames[] = {"Ready", "", "Paused", "Crashed"};
++    char buf[96];
++    rn.shownScore = rnScore();
++    lv_snprintf(buf, sizeof(buf), _("Score %u\nCoins %u\nBest %u\n%s"), (unsigned)rn.shownScore, (unsigned)rn.coins,
++                (unsigned)rn.best, _(phaseNames[rn.phase]));
++    lv_label_set_text(rn.status, buf);
++    lv_label_set_text(lv_obj_get_child(rn.startButton, 0), rn.phase == 1 ? _("Pause") : rn.phase == 3 ? _("Again") : _("Start"));
++}
++
++// starts a run, or goes on with it; false when it was running already
++static bool rnStart(void)
++{
++    if (rn.phase == 1)
++        return false;
++    if (rn.phase == 3) {
++        if (rn.overMs < 600)
++            return true; // not straight into a new run with the key that was too late
++        resetRn();
++    }
++    rn.phase = 1;
++    rn.lastTick = lv_tick_get();
++    rnShowStatus();
++    return true;
++}
++
++static void rnPause(void)
++{
++    if (rn.phase == 1) {
++        rn.phase = 2;
++        rnShowStatus();
++    } else {
++        rnStart();
++    }
++}
++
++// a step to the track on the left (-1) or right (1), a jump, a duck: each also starts a run
++static void rnStep(int by)
++{
++    if (rnStart())
++        return;
++    rn.lane = (int8_t)std::max(0, std::min(2, rn.lane + by));
++}
++
++static void rnJump(void)
++{
++    if (rnStart())
++        return;
++    if (rn.jumpT < 0) {
++        rn.jumpT = 0;
++        rn.duckT = 0;
++    }
++}
++
++static void rnDuck(void)
++{
++    if (rnStart())
++        return;
++    rn.jumpT = -1; // out of a jump straight down
++    rn.duckT = rnDuckS;
++}
++
++static void rnCrash(void)
++{
++    rn.phase = 3;
++    rn.overMs = 0;
++    if (rnScore() > rn.best) {
++        rn.best = rnScore();
++        saveRn();
++    }
++    lv_obj_invalidate(rn.field);
++    rnShowStatus();
++}
++
++static void rnTick(lv_timer_t *timer)
++{
++    if (rn.phase == 3) {
++        rn.overMs += rnTickMs;
++        return;
++    }
++    if (rn.phase != 1)
++        return;
++    // by the time that really went by, so that a slow picture does not slow the run
++    uint32_t ms = std::min((uint32_t)100, lv_tick_elaps(rn.lastTick));
++    rn.lastTick = lv_tick_get();
++    float dt = ms / 1000.0f;
++    rn.runS += dt;
++    rn.speed = std::min(22.0f, 9.0f + rn.runS * 0.13f);
++    float step = rn.speed * dt;
++    rn.dist += step;
++    if (rn.jumpT >= 0 && (rn.jumpT += dt) >= rnJumpS)
++        rn.jumpT = -1;
++    if (rn.duckT > 0)
++        rn.duckT = std::max(0.0f, rn.duckT - dt);
++    float glide = 9 * dt; // to the next track in a ninth of a second
++    if (rn.lanePos < rn.lane)
++        rn.lanePos = std::min((float)rn.lane, rn.lanePos + glide);
++    else
++        rn.lanePos = std::max((float)rn.lane, rn.lanePos - glide);
++
++    // what you meet on the track you are on: everything that came by in this step
++    int lane = (int)lroundf(rn.lanePos);
++    float high = rnJumpH();
++    bool ducking = rn.duckT > 0 && high < 4;
++    int kept = 0;
++    bool crashed = false;
++    for (int i = 0; i < rn.count; i++) {
++        RnThing &t = rn.thing[i];
++        float d = t.pos - rn.dist, len = t.type == rnWagon ? rnWagonLen : 0;
++        bool here = t.lane == lane && d < 0.5f && d + len + step > -0.5f;
++        if (here && t.type == rnCoin) {
++            rn.coins++;
++            continue; // picked up
++        }
++        if (here && (t.type == rnWagon || (t.type == rnLow && high < 12) || (t.type == rnHigh && !ducking)))
++            crashed = true;
++        if (d + len > -8)
++            rn.thing[kept++] = t;
++    }
++    rn.count = kept;
++    while (rn.nextRow < rn.dist + rnFar)
++        rnAddRow();
++    if (crashed) {
++        rnCrash();
++        return;
++    }
++    if (rnScore() != rn.shownScore)
++        rnShowStatus();
++    lv_obj_invalidate(rn.field);
++}
++
++static void closeRn(void)
++{
++    if (rn.phase == 1) {
++        rn.phase = 2;
++        rnShowStatus();
++    }
++    lv_timer_pause(rn.timer);
++    lv_obj_set_hidden(rn.panel, true);
++    lv_group_focus_obj(rnTile);
++}
++
++static void rnBox(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, float x1, float y1, float x2, float y2, uint32_t color,
++                  int32_t radius = 0)
++{
++    rect->bg_color = lv_color_hex(color);
++    rect->radius = radius;
++    lv_area_t a = {(int32_t)lroundf(x1), (int32_t)lroundf(y1), (int32_t)lroundf(x2), (int32_t)lroundf(y2)};
++    if (a.x2 < a.x1 || a.y2 < a.y1)
++        return;
++    lv_draw_rect(layer, rect, &a);
++}
++
++// a four-sided shape, its corners in order around it
++static void rnQuad(lv_layer_t *layer, uint32_t color, float x1, float y1, float x2, float y2, float x3, float y3, float x4,
++                   float y4)
++{
++    lv_draw_triangle_dsc_t tri;
++    lv_draw_triangle_dsc_init(&tri);
++    tri.color = lv_color_hex(color);
++    tri.p[0] = {(lv_value_precise_t)x1, (lv_value_precise_t)y1};
++    tri.p[1] = {(lv_value_precise_t)x2, (lv_value_precise_t)y2};
++    tri.p[2] = {(lv_value_precise_t)x3, (lv_value_precise_t)y3};
++    lv_draw_triangle(layer, &tri);
++    tri.p[1] = {(lv_value_precise_t)x3, (lv_value_precise_t)y3};
++    tri.p[2] = {(lv_value_precise_t)x4, (lv_value_precise_t)y4};
++    lv_draw_triangle(layer, &tri);
++}
++
++// how large something d metres ahead shows: 1 where the runner is
++static float rnScale(float d)
++{
++    return rnEye / (rnEye + std::max(d, -5.0f));
++}
++
++// one thing on its track, as seen from behind the runner
++static void rnDrawThing(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, const lv_area_t &a, const RnThing &t)
++{
++    float d = t.pos - rn.dist, s = rnScale(d);
++    float cx = a.x1 + rn.fw / 2.0f, hy = a.y1 + rn.horizon, depth = rn.ground - rn.horizon;
++    float x = cx + (t.lane - 1) * rn.laneW * s, y = hy + depth * s; // its foot on the ground
++    switch (t.type) {
++    case rnCoin: {
++        float r = std::max(1.0f, 5 * s);
++        rnBox(layer, rect, x - r, y - 13 * s - r, x + r, y - 13 * s + r, 0xfff2c230, LV_RADIUS_CIRCLE);
++        if (r >= 3)
++            rnBox(layer, rect, x - r / 2, y - 13 * s - r / 2, x + r / 2, y - 13 * s + r / 2, 0xfffbe58a, LV_RADIUS_CIRCLE);
++        break;
++    }
++    case rnLow: { // a low red and white barrier, to jump over
++        float w = rn.laneW * 0.4f * s, h = 14 * s;
++        rnBox(layer, rect, x - w, y - h, x + w, y, 0xffd8402c);
++        if (w >= 4)
++            for (int i = 0; i < 2; i++) {
++                float x1 = x - w + (0.25f + i) * w;
++                rnBox(layer, rect, x1, y - h, x1 + w / 2, y - h * 0.45f, 0xfff4f0e8);
++            }
++        break;
++    }
++    case rnHigh: { // a yellow bar on two posts, room to duck under it
++        float w = rn.laneW * 0.4f * s, post = std::max(1.0f, 3 * s);
++        rnBox(layer, rect, x - w, y - 36 * s, x - w + post, y, 0xff8a8f98);
++        rnBox(layer, rect, x + w - post, y - 36 * s, x + w, y, 0xff8a8f98);
++        rnBox(layer, rect, x - w, y - 36 * s, x + w, y - 19 * s, 0xfff0b428);
++        if (w >= 4)
++            for (int i = 0; i < 3; i++) {
++                float x1 = x - w + (0.2f + i * 0.66f) * w;
++                rnBox(layer, rect, x1, y - 36 * s, x1 + w * 0.3f, y - 19 * s, 0xff2a2a2e);
++            }
++        break;
++    }
++    default: { // a wagon: its roof, the side towards the middle, and its end
++        static const uint32_t ends[3] = {0xff3a78c8, 0xff3f9a5a, 0xffa8553c}, sides[3] = {0xff2a5a98, 0xff2e7444, 0xff7e3e2c},
++                              roofs[3] = {0xff6a9ad8, 0xff68b47e, 0xffc47a62};
++        float s2 = rnScale(d + rnWagonLen), w = rn.laneW * 0.42f, h = 48;
++        float x2 = cx + (t.lane - 1) * rn.laneW * s2, y2 = hy + depth * s2;
++        rnQuad(layer, roofs[t.tint], x - w * s, y - h * s, x + w * s, y - h * s, x2 + w * s2, y2 - h * s2, x2 - w * s2,
++               y2 - h * s2);
++        if (t.lane != 1) {
++            float side = t.lane == 0 ? 1 : -1;
++            rnQuad(layer, sides[t.tint], x + side * w * s, y - h * s, x + side * w * s, y, x2 + side * w * s2, y2,
++                   x2 + side * w * s2, y2 - h * s2);
++        }
++        rnBox(layer, rect, x - w * s, y - h * s, x + w * s, y, ends[t.tint]);
++        if (w * s >= 5) { // its door and its lamps
++            rnBox(layer, rect, x - w * s * 0.35f, y - h * s * 0.8f, x + w * s * 0.35f, y - h * s * 0.12f, sides[t.tint]);
++            rnBox(layer, rect, x - w * s * 0.85f, y - h * s * 0.24f, x - w * s * 0.6f, y - h * s * 0.1f, 0xfff4e08a);
++            rnBox(layer, rect, x + w * s * 0.6f, y - h * s * 0.24f, x + w * s * 0.85f, y - h * s * 0.1f, 0xfff4e08a);
++        }
++        break;
++    }
++    }
++}
++
++// the runner from behind: running with swinging legs, tucked up in a jump, low in a duck
++static void rnDrawRunner(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, const lv_area_t &a)
++{
++    float x = a.x1 + rn.fw / 2.0f + (rn.lanePos - 1) * rn.laneW, ground = a.y1 + rn.ground, high = rnJumpH();
++    float y = ground - high;
++    bool over = rn.phase == 3, ducking = rn.duckT > 0 && high < 4;
++    uint32_t coat = over ? 0xffc03a3a : 0xffe8742c, skin = 0xffe8c09a, legs = 0xff2c3a58, hair = 0xff4a3222;
++    float shade = 9 - high * 0.12f;
++    rnBox(layer, rect, x - shade, ground - 2, x + shade, ground + 2, 0xff1c1a1c, LV_RADIUS_CIRCLE);
++    if (ducking) {
++        rnBox(layer, rect, x - 8, y - 5, x + 8, y, legs, 2);
++        rnBox(layer, rect, x - 7, y - 12, x + 7, y - 4, coat, 3);
++        rnBox(layer, rect, x - 4, y - 17, x + 4, y - 9, hair, LV_RADIUS_CIRCLE);
++        return;
++    }
++    // the legs: one forward and one back in turn, both drawn up in a jump
++    float swing = rn.phase == 1 ? sinf(rn.dist * 1.6f) : 0.4f;
++    float l1 = high > 0 ? 6 : 8 + 3 * swing, l2 = high > 0 ? 6 : 8 - 3 * swing;
++    rnBox(layer, rect, x - 5, y - l1 - 2, x - 1, y - 2 + (l1 - 8), legs, 1);
++    rnBox(layer, rect, x + 1, y - l2 - 2, x + 5, y - 2 + (l2 - 8), legs, 1);
++    float top = y - 10;
++    rnBox(layer, rect, x - 6, top - 13, x + 6, top, coat, 3);
++    rnBox(layer, rect, x - 9, top - 12, x - 6, top - 4 + 2 * swing, coat, 1); // the arms
++    rnBox(layer, rect, x + 6, top - 12, x + 9, top - 4 - 2 * swing, coat, 1);
++    rnBox(layer, rect, x - 4, top - 18, x + 4, top - 14, skin, 2);            // the neck and ears
++    rnBox(layer, rect, x - 5, top - 23, x + 5, top - 13, hair, LV_RADIUS_CIRCLE);
++}
++
++/**
++ * @brief draws the way ahead: the evening sky with far hills, the ground, the three tracks with their sleepers
++ *        coming on, the things on them from the farthest to the nearest, and the runner
++ */
++static void rnDrawField(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(rn.field, &a);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    float cx = a.x1 + rn.fw / 2.0f, hy = a.y1 + rn.horizon, depth = rn.ground - rn.horizon;
++    rnBox(layer, &rect, a.x1, a.y1, a.x2, hy, 0xff1c2a4a);
++    rnBox(layer, &rect, a.x1, hy - 12, a.x2, hy, 0xff3a3f66);
++    // hills along the horizon
++    static const int16_t hills[][3] = {{18, 46, 11}, {70, 60, 16}, {128, 40, 9}, {170, 70, 14}, {222, 50, 10}};
++    for (auto &hill : hills)
++        rnBox(layer, &rect, a.x1 + hill[0] * rn.fw / 240.0f - hill[1] / 2.0f, hy - hill[2], a.x1 + hill[0] * rn.fw / 240.0f + hill[1] / 2.0f,
++              hy + hill[2], 0xff141c30, LV_RADIUS_CIRCLE);
++    rnBox(layer, &rect, a.x1, hy, a.x2, a.y2, 0xff3a3632);
++
++    // the tracks: the bed, the sleepers every three metres, the two rails
++    float sFar = rnScale(rnFar), sNear = (a.y2 + 1 - hy) / depth;
++    for (int l = 0; l < 3; l++) {
++        float off = (l - 1) * rn.laneW, w = rn.laneW * 0.42f;
++        rnQuad(layer, 0xff4a4540, cx + (off - w) * sFar, hy + depth * sFar, cx + (off + w) * sFar, hy + depth * sFar,
++               cx + (off + w) * sNear, a.y2 + 1, cx + (off - w) * sNear, a.y2 + 1);
++    }
++    float first = 3 - fmodf(rn.dist, 3.0f) - 6;
++    for (float d = first; d < 48; d += 3) {
++        float s = rnScale(d), y = hy + depth * s, thick = std::max(1.0f, 2.5f * s);
++        if (d < -4.5f || y - thick > a.y2)
++            continue;
++        for (int l = 0; l < 3; l++) {
++            float x = cx + (l - 1) * rn.laneW * s, w = rn.laneW * 0.36f * s;
++            rnBox(layer, &rect, x - w, y - thick / 2, x + w, y + thick / 2, 0xff6a5a48);
++        }
++    }
++    lv_draw_line_dsc_t line;
++    lv_draw_line_dsc_init(&line);
++    line.color = lv_color_hex(0xffa8adb6);
++    line.width = 2;
++    for (int l = 0; l < 3; l++)
++        for (int side = -1; side <= 1; side += 2) {
++            float off = (l - 1) * rn.laneW + side * rn.laneW * 0.26f;
++            line.p1 = {(lv_value_precise_t)(cx + off * sFar), (lv_value_precise_t)(hy + depth * sFar)};
++            line.p2 = {(lv_value_precise_t)(cx + off * sNear), (lv_value_precise_t)(a.y2 + 1)};
++            lv_draw_line(layer, &line);
++        }
++
++    // the things, the farthest first; what is beside or behind the runner comes over them
++    int near = 0;
++    while (near < rn.count && rn.thing[near].pos - rn.dist < -0.6f)
++        near++;
++    for (int i = rn.count - 1; i >= near; i--)
++        rnDrawThing(layer, &rect, a, rn.thing[i]);
++    rnDrawRunner(layer, &rect, a);
++    for (int i = near - 1; i >= 0; i--)
++        rnDrawThing(layer, &rect, a, rn.thing[i]);
++}
++
++/**
++ * @brief keys: left and right (the trackball, A D, H L) step to the track beside you; up (W, K, Space) jumps,
++ *        down (S, J) ducks; any of them, and Enter (the trackball press), starts a run; P pauses, Esc closes.
++ *        While no run goes on the trackball goes to the buttons; on them the arrows go along them, Esc goes
++ *        back
++ */
++static void rnKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    // the letters act on the field also when one of the buttons has the focus
++    if (obj != rn.field && k && k < 0x80 && strchr("wasdp ", (int)k)) {
++        obj = rn.field;
++        lv_group_focus_obj(rn.field);
++    }
++    if (obj == rn.field) {
++        uint32_t arrow = gameArrow(key);
++        bool isArrow = arrow == LV_KEY_LEFT || arrow == LV_KEY_RIGHT || arrow == LV_KEY_UP || arrow == LV_KEY_DOWN;
++        if (isArrow && key == arrow && rn.phase != 1)
++            lv_group_focus_obj(rn.close); // the trackball goes to the buttons while no run goes on
++        else if (arrow == LV_KEY_LEFT)
++            rnStep(-1);
++        else if (arrow == LV_KEY_RIGHT)
++            rnStep(1);
++        else if (arrow == LV_KEY_UP || k == ' ')
++            rnJump();
++        else if (arrow == LV_KEY_DOWN)
++            rnDuck();
++        else if (key == LV_KEY_ENTER)
++            rn.phase == 1 ? rnJump() : (void)rnStart();
++        else if (k == 'p')
++            rnPause();
++        else if (key == LV_KEY_ESC)
++            closeRn();
++        else
++            return;
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(rn.field);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        auto it = std::find(rn.chain.begin(), rn.chain.end(), obj);
++        if (it != rn.chain.end()) {
++            int32_t i = it - rn.chain.begin() + (key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++            if (i >= 0 && i < (int32_t)rn.chain.size())
++                lv_group_focus_obj(rn.chain[i]);
++        }
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *rnButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t onClick)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, onClick, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, rnKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++/**
++ * @brief Track runner over the whole home panel: the way ahead on the left, close, the score, the keys and
++ *        start / pause on the right
++ */
++static void createTrackRunner(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = rn.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, side = 66, bh = 28;
++    rn.fw = w - 3 * gap - side;
++    rn.fh = h - 2 * gap;
++    rn.horizon = rn.fh * 22 / 100;
++    rn.ground = rn.fh - 16;
++    rn.laneW = rn.fw * 30 / 100;
++    lv_obj_t *field = rn.field = lv_obj_create(panel);
++    lv_obj_remove_style_all(field);
++    lv_obj_set_pos(field, gap, gap);
++    lv_obj_set_size(field, rn.fw, rn.fh);
++    lv_obj_set_scrollable(field, false);
++    lv_obj_set_clickable(field, true);
++    lv_obj_add_event_cb(field, rnDrawField, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        field,
++        [](lv_event_t *e) {
++            // a touch on the left or right third steps that way, in the middle it jumps (the upper half) or
++            // ducks (the lower half); Enter comes as a key
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++                return;
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(rn.field, &a);
++            if (pt.x < a.x1 + rn.fw / 3)
++                rnStep(-1);
++            else if (pt.x > a.x1 + 2 * rn.fw / 3)
++                rnStep(1);
++            else if (pt.y < a.y1 + rn.fh / 2)
++                rnJump();
++            else
++                rnDuck();
++        },
++        LV_EVENT_PRESSED, NULL);
++    lv_obj_add_event_cb(field, rnKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(field, (lv_obj_flag_t)(LV_OBJ_FLAG_LETTER_KEYS | LV_OBJ_FLAG_ARROW_KEYS));
++    lv_group_add_obj(lv_group_get_default(), field);
++
++    // right of the way: close, the score, the keys and start / pause
++    int32_t x = gap + rn.fw + gap, sw = w - x - gap;
++    rn.close = rnButton(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closeRn(); });
++    rn.status = lv_label_create(panel);
++    lv_obj_set_width(rn.status, sw);
++    lv_label_set_long_mode(rn.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(rn.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(rn.status, x + 2, gap + bh + 4);
++    lv_obj_t *help = lv_label_create(panel);
++    lv_obj_set_width(help, sw);
++    lv_label_set_long_mode(help, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(help, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(help, lv_color_hex(0xff9aa3ad), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(help, _("A D: track\nW: jump\nS: duck\nP: pause"));
++    lv_obj_set_pos(help, x + 2, gap + bh + 76);
++    rn.startButton = rnButton(panel, "", x, h - gap - bh, sw, bh, [](lv_event_t *e) {
++        rnPause();
++        lv_group_focus_obj(rn.field);
++    });
++
++    rn.chain = {field, rn.close, rn.startButton};
++    loadRn();
++    resetRn();
++    rn.timer = lv_timer_create(rnTick, rnTickMs, NULL);
++    lv_timer_pause(rn.timer);
++}
++
++static void openTrackRunner(void)
++{
++    if (!rn.panel)
++        createTrackRunner();
++    lv_obj_set_hidden(rn.panel, false);
++    lv_obj_move_foreground(rn.panel);
++    lv_timer_resume(rn.timer);
++    rnShowStatus();
++    lv_group_focus_obj(rn.field);
++}
++
++// the icon: someone running, in a 36 x 36 design
++static bool rnIconShape(float x, float y)
++{
++    if (std::hypot(x - 21.5f, y - 7.5f) < 3.6f) // the head
++        return true;
++    // the body, the arms and the legs as thick strokes: x1, y1, x2, y2
++    static const float strokes[][4] = {
++        {19.5f, 12.5f, 16, 21.5f}, // the body, leaning forward
++        {19, 14, 24.5f, 17.5f},    {24.5f, 17.5f, 28.5f, 14.5f}, // the arm in front
++        {19, 14, 13, 15},          {13, 15, 10, 19.5f},          // the arm behind
++        {16, 21.5f, 21.5f, 25},    {21.5f, 25, 20.5f, 31.5f},    // the leg in front
++        {16, 21.5f, 11.5f, 26},    {11.5f, 26, 5.5f, 26.5f},     // the leg behind
++    };
++    for (auto &s : strokes) {
++        float vx = s[2] - s[0], vy = s[3] - s[1], wx = x - s[0], wy = y - s[1];
++        float along = std::max(0.0f, std::min(1.0f, (wx * vx + wy * vy) / (vx * vx + vy * vy)));
++        if (std::hypot(wx - along * vx, wy - along * vy) < 1.6f)
++            return true;
++    }
++    return false;
++}
++
++static void createTrackRunnerTile(void)
++{
++    static lv_image_dsc_t icon;
++    rnTile = createAppTile(shapeIcon(icon, rnIconShape), _("Track runner"), [](lv_event_t *e) { openTrackRunner(); });
++}
++
++#undef rn
++
+ // "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
+ // squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
+ // firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
+@@ -42496,6 +43179,7 @@
+     createFkTile();
+     createBubTile();
+     createMzTile();
++    createTrackRunnerTile();
+     createBlocksTile();
+     createWarshipsTile();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
