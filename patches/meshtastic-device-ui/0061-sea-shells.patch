@@ -1,0 +1,765 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -34381,6 +34381,753 @@
+ 
+ #undef pzl
+ 
++// "Sea Shells": a beach of 8 x 8, 9 x 9 or 10 x 10 places with a shell on each, of six kinds. Swap two shells
++// that lie beside each other so that three or more of a kind come to lie in a row or a column: those are
++// washed away, the shells above them slide down and new ones wash in from the top, which can make more rows
++// (each one in the same move counts more). A swap that makes no row goes back. The game ends when no swap
++// makes a row any more. The game is kept, and the best score for each size of beach
++
++static const char *ssFile = "/prefs/uiseashells.dat";
++constexpr uint32_t ssTickMs = 30;
++constexpr int ssMax = 10, ssKinds = 6;
++constexpr int ssSwapSteps = 5, ssFlashSteps = 6;
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct SeaShellsState {
++    uint8_t n;                    // places in a row: 8, 9 or 10; 0 no game yet
++    int8_t cell[ssMax][ssMax];    // the kind of shell on each place, -1 none
++    int16_t off[ssMax][ssMax];    // how far above its place a sliding shell still is, in pixels
++    bool gone[ssMax][ssMax];      // being washed away
++    uint32_t score, best[3], cleared;
++    bool over;
++    uint8_t phase;                // 0 waiting for a move, 1 swapping, 2 swapping back, 3 washing away, 4 sliding
++    uint8_t step;                 // of the swap or the washing away
++    uint8_t chainNo;              // the rows made in this move, one after the other
++    int8_t ar, ac, br, bc;        // the two places of the swap
++    int8_t curR, curC;            // the cursor
++    bool picked;                  // the shell under the cursor is picked up: an arrow swaps it that way
++    int8_t hint[4];               // a swap that makes a row
++    uint16_t hintTicks;           // while it is shown
++    int8_t pressR, pressC;        // where a touch began
++    bool dirty;                   // to be saved
++    lv_timer_t *timer;            // paused while the game is closed
++    lv_obj_t *panel, *board, *status, *close, *hintButton, *newGame;
++    std::vector<lv_obj_t *> chain; // the focus order
++    int32_t room, size;           // the most the board's side can be; a place's side
++};
++static lv_obj_t *ssTile; // the app tile
++static SeaShellsState *ssStatePtr;
++#define ss (psramState(ssStatePtr))
++
++static uint32_t ssRandom(uint32_t below)
++{
++#ifdef ESP_PLATFORM
++    return esp_random() % below;
++#else
++    static std::random_device rd;
++    return rd() % below;
++#endif
++}
++
++// marks the shells that lie three or more of a kind in a row or a column; how many
++static int ssFindRows(bool mark[ssMax][ssMax])
++{
++    int n = ss.n, count = 0;
++    for (int r = 0; r < n; r++)
++        for (int c = 0; c < n; c++)
++            mark[r][c] = false;
++    for (int dir = 0; dir < 2; dir++)
++        for (int i = 0; i < n; i++)
++            for (int j = 0; j < n;) {
++                int8_t kind = dir ? ss.cell[j][i] : ss.cell[i][j];
++                int len = 1;
++                while (j + len < n && (dir ? ss.cell[j + len][i] : ss.cell[i][j + len]) == kind)
++                    len++;
++                if (kind >= 0 && len >= 3)
++                    for (int k = 0; k < len; k++)
++                        (dir ? mark[j + k][i] : mark[i][j + k]) = true;
++                j += len;
++            }
++    for (int r = 0; r < n; r++)
++        for (int c = 0; c < n; c++)
++            count += mark[r][c];
++    return count;
++}
++
++// a swap that makes a row, kept as the hint; false when there is none left
++static bool ssFindMove(void)
++{
++    bool mark[ssMax][ssMax];
++    int n = ss.n;
++    for (int r = 0; r < n; r++)
++        for (int c = 0; c < n; c++)
++            for (int d = 0; d < 2; d++) {
++                int r2 = r + d, c2 = c + 1 - d;
++                if (r2 >= n || c2 >= n)
++                    continue;
++                std::swap(ss.cell[r][c], ss.cell[r2][c2]);
++                int found = ssFindRows(mark);
++                std::swap(ss.cell[r][c], ss.cell[r2][c2]);
++                if (found) {
++                    ss.hint[0] = r, ss.hint[1] = c, ss.hint[2] = r2, ss.hint[3] = c2;
++                    return true;
++                }
++            }
++    return false;
++}
++
++static int ssSizeIndex(void)
++{
++    return ss.n >= 8 && ss.n <= 10 ? ss.n - 8 : 0;
++}
++
++// "<n> <score> <cleared> <over> <best 8> <best 9> <best 10>\n<the kind on each place, row by row>\n"
++static void saveSs(void)
++{
++    ss.dirty = false;
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(ssFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", ssFile);
++        return;
++    }
++    std::string s = std::to_string(ss.n) + " " + std::to_string(ss.score) + " " + std::to_string(ss.cleared) + " " +
++                    std::to_string(ss.over ? 1 : 0);
++    for (uint32_t best : ss.best)
++        s += " " + std::to_string(best);
++    s += '\n';
++    for (int r = 0; r < ss.n; r++)
++        for (int c = 0; c < ss.n; c++)
++            s += (char)('0' + ss.cell[r][c]);
++    s += '\n';
++    file.write((const uint8_t *)s.data(), s.size());
++    file.close();
++}
++
++static void loadSs(void)
++{
++    ss.n = 0;
++    File file = fileSystem.open(ssFile, "r");
++    if (!file)
++        return;
++    String head = file.readStringUntil('\n');
++    String cells = file.readStringUntil('\n');
++    file.close();
++    int n, over;
++    unsigned score, cleared, best[3];
++    if (sscanf(head.c_str(), "%d %u %u %d %u %u %u", &n, &score, &cleared, &over, &best[0], &best[1], &best[2]) != 7)
++        return;
++    for (int i = 0; i < 3; i++)
++        ss.best[i] = best[i];
++    if (n < 8 || n > ssMax || (int)cells.length() < n * n)
++        return;
++    for (int i = 0; i < n * n; i++)
++        if (cells[i] < '0' || cells[i] >= '0' + ssKinds)
++            return;
++    for (int i = 0; i < n * n; i++)
++        ss.cell[i / n][i % n] = cells[i] - '0';
++    ss.n = n;
++    ss.score = score;
++    ss.cleared = cleared;
++    ss.over = over != 0;
++    bool mark[ssMax][ssMax];
++    if (ssFindRows(mark)) // not a beach at rest
++        ss.n = 0;
++    else if (!ss.over && !ssFindMove())
++        ss.over = true;
++}
++
++static uint32_t ssLevel(void)
++{
++    return 1 + ss.cleared / 60;
++}
++
++static void ssShowStatus(void)
++{
++    if (!ss.panel)
++        return;
++    // each number on a line of its own: the column is narrow
++    char buf[96], level[24];
++    lv_snprintf(level, sizeof(level), _("Level %u"), (unsigned)ssLevel());
++    lv_snprintf(buf, sizeof(buf), _("Score\n%u\nBest\n%u\n%s"), (unsigned)ss.score, (unsigned)ss.best[ssSizeIndex()],
++                ss.over ? _("No more moves") : level);
++    lv_label_set_text(ss.status, buf);
++}
++
++// a new beach of n x n: no rows on it yet, and at least one swap that makes one
++static void ssNewGame(int n)
++{
++    ss.n = n;
++    do {
++        for (int r = 0; r < n; r++)
++            for (int c = 0; c < n; c++) {
++                int8_t kind;
++                do {
++                    kind = ssRandom(ssKinds);
++                } while ((c >= 2 && ss.cell[r][c - 1] == kind && ss.cell[r][c - 2] == kind) ||
++                         (r >= 2 && ss.cell[r - 1][c] == kind && ss.cell[r - 2][c] == kind));
++                ss.cell[r][c] = kind;
++            }
++    } while (!ssFindMove());
++    memset(ss.off, 0, sizeof(ss.off));
++    memset(ss.gone, 0, sizeof(ss.gone));
++    ss.score = ss.cleared = 0;
++    ss.over = false;
++    ss.phase = 0;
++    ss.picked = false;
++    ss.hintTicks = 0;
++    ss.curR = ss.curC = n / 2;
++    saveSs();
++}
++
++// the rows there are now are washed away (true), or there are none (false)
++static bool ssStartWash(void)
++{
++    int found = ssFindRows(ss.gone);
++    if (!found)
++        return false;
++    ss.chainNo++;
++    ss.score += 10 * found * ss.chainNo * ssLevel();
++    ss.cleared += found;
++    ss.phase = 3;
++    ss.step = 0;
++    ssShowStatus();
++    return true;
++}
++
++// the washed away shells are gone: those above slide down, new ones come in from the top
++static void ssCollapse(void)
++{
++    int n = ss.n;
++    for (int c = 0; c < n; c++) {
++        int to = n - 1;
++        for (int r = n - 1; r >= 0; r--) {
++            if (ss.gone[r][c])
++                continue;
++            ss.cell[to][c] = ss.cell[r][c];
++            ss.off[to][c] = (to - r) * ss.size;
++            to--;
++        }
++        int holes = to + 1;
++        for (int r = to; r >= 0; r--) {
++            ss.cell[r][c] = ssRandom(ssKinds);
++            ss.off[r][c] = holes * ss.size;
++        }
++    }
++    memset(ss.gone, 0, sizeof(ss.gone));
++    ss.phase = 4;
++}
++
++// the move is over: the beach is at rest
++static void ssSettle(void)
++{
++    ss.phase = 0;
++    if (!ssFindMove()) {
++        ss.over = true;
++        ss.picked = false;
++    }
++    if (ss.score > ss.best[ssSizeIndex()])
++        ss.best[ssSizeIndex()] = ss.score;
++    saveSs();
++    ssShowStatus();
++}
++
++// swaps the shell on (r, c) with the one beside it at (r2, c2); it goes back when that makes no row
++static void ssSwap(int r, int c, int r2, int c2)
++{
++    if (ss.phase != 0 || ss.over || !ss.n || r2 < 0 || c2 < 0 || r2 >= ss.n || c2 >= ss.n)
++        return;
++    ss.picked = false;
++    ss.hintTicks = 0;
++    ss.ar = r, ss.ac = c, ss.br = r2, ss.bc = c2;
++    std::swap(ss.cell[r][c], ss.cell[r2][c2]);
++    ss.curR = r2, ss.curC = c2;
++    ss.phase = 1;
++    ss.step = 0;
++    ss.chainNo = 0;
++}
++
++static void ssTick(lv_timer_t *timer)
++{
++    if (!ss.n)
++        return;
++    if (ss.hintTicks) {
++        ss.hintTicks--;
++        if (ss.hintTicks % 8 == 0)
++            lv_obj_invalidate(ss.board);
++    }
++    if (ss.phase == 0)
++        return;
++    if (ss.phase == 1 || ss.phase == 2) {
++        if (++ss.step >= ssSwapSteps) {
++            if (ss.phase == 2) {
++                ss.phase = 0;
++            } else if (!ssStartWash()) { // no row: back again
++                std::swap(ss.cell[ss.ar][ss.ac], ss.cell[ss.br][ss.bc]);
++                ss.curR = ss.ar, ss.curC = ss.ac;
++                ss.phase = 2;
++                ss.step = 0;
++            }
++        }
++    } else if (ss.phase == 3) {
++        if (++ss.step >= ssFlashSteps)
++            ssCollapse();
++    } else {
++        bool sliding = false;
++        int32_t speed = std::max((int32_t)4, ss.size / 3);
++        for (int r = 0; r < ss.n; r++)
++            for (int c = 0; c < ss.n; c++)
++                if (ss.off[r][c] > 0) {
++                    ss.off[r][c] = (int16_t)std::max((int32_t)0, ss.off[r][c] - speed);
++                    sliding = sliding || ss.off[r][c] > 0;
++                }
++        if (!sliding && !ssStartWash())
++            ssSettle();
++    }
++    lv_obj_invalidate(ss.board);
++}
++
++static void ssBox(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, float x1, float y1, float x2, float y2, uint32_t color,
++                  int32_t radius = 0)
++{
++    rect->bg_color = lv_color_hex(color);
++    rect->radius = radius;
++    lv_area_t a = {(int32_t)lroundf(x1), (int32_t)lroundf(y1), (int32_t)lroundf(x2), (int32_t)lroundf(y2)};
++    lv_draw_rect(layer, rect, &a);
++}
++
++static void ssDisc(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, float x, float y, float r, uint32_t color)
++{
++    ssBox(layer, rect, x - r, y - r, x + r, y + r, color, LV_RADIUS_CIRCLE);
++}
++
++static void ssTriangle(lv_layer_t *layer, uint32_t color, float x1, float y1, float x2, float y2, float x3, float y3)
++{
++    lv_draw_triangle_dsc_t tri;
++    lv_draw_triangle_dsc_init(&tri);
++    tri.color = lv_color_hex(color);
++    tri.p[0] = {(lv_value_precise_t)x1, (lv_value_precise_t)y1};
++    tri.p[1] = {(lv_value_precise_t)x2, (lv_value_precise_t)y2};
++    tri.p[2] = {(lv_value_precise_t)x3, (lv_value_precise_t)y3};
++    lv_draw_triangle(layer, &tri);
++}
++
++static void ssLine(lv_layer_t *layer, uint32_t color, float x1, float y1, float x2, float y2)
++{
++    lv_draw_line_dsc_t line;
++    lv_draw_line_dsc_init(&line);
++    line.color = lv_color_hex(color);
++    line.width = 1;
++    line.p1.x = x1, line.p1.y = y1, line.p2.x = x2, line.p2.y = y2;
++    lv_draw_line(layer, &line);
++}
++
++// a shell of a kind with its middle at (x, y), in a circle of radius R: each kind has its own shape and colour
++static void ssDrawShell(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, int kind, float x, float y, float R)
++{
++    switch (kind) {
++    case 0: // a scallop: a violet fan with ribs, its hinge at the bottom
++        ssDisc(layer, rect, x, y - R * 0.2f, R * 0.8f, 0xffb478e0);
++        ssTriangle(layer, 0xffb478e0, x - R * 0.72f, y + R * 0.15f, x + R * 0.72f, y + R * 0.15f, x, y + R);
++        for (int i = -1; i <= 1; i++)
++            ssLine(layer, 0xff6a3c98, x, y + R * 0.85f, x + i * R * 0.5f, y - R * 0.8f);
++        break;
++    case 1: // a snail's shell: yellow, wound around to its middle
++        ssDisc(layer, rect, x, y, R * 0.95f, 0xfff0c030);
++        ssDisc(layer, rect, x + R * 0.12f, y + R * 0.1f, R * 0.62f, 0xffb07a14);
++        ssDisc(layer, rect, x + R * 0.2f, y + R * 0.16f, R * 0.34f, 0xfff0c030);
++        ssDisc(layer, rect, x + R * 0.26f, y + R * 0.2f, R * 0.12f, 0xffb07a14);
++        break;
++    case 2: // a mussel: long and blue, with a pale line along it
++        ssBox(layer, rect, x - R * 0.55f, y - R, x + R * 0.55f, y + R, 0xff3c7ee0, LV_RADIUS_CIRCLE);
++        ssLine(layer, 0xffb8d4ff, x - R * 0.15f, y - R * 0.6f, x - R * 0.15f, y + R * 0.6f);
++        break;
++    case 3: // a starfish: five red arms
++        for (int i = 0; i < 5; i++) {
++            float a = -1.5708f + i * 1.25664f;
++            ssTriangle(layer, 0xfff0502c, x + R * cosf(a), y + R * sinf(a), x + R * 0.45f * cosf(a + 1.9f),
++                       y + R * 0.45f * sinf(a + 1.9f), x + R * 0.45f * cosf(a - 1.9f), y + R * 0.45f * sinf(a - 1.9f));
++        }
++        ssDisc(layer, rect, x, y, R * 0.2f, 0xffffb090);
++        break;
++    case 4: // a cone shell: green, wide at the top and down to a point
++        ssTriangle(layer, 0xff2cb070, x - R * 0.8f, y - R * 0.55f, x + R * 0.8f, y - R * 0.55f, x, y + R);
++        ssBox(layer, rect, x - R * 0.8f, y - R * 0.95f, x + R * 0.8f, y - R * 0.5f, 0xff8ae0b4, 2);
++        ssLine(layer, 0xff14683c, x - R * 0.45f, y, x + R * 0.45f, y);
++        break;
++    default: // a sand dollar: pale and round, five dots around its middle
++        ssDisc(layer, rect, x, y, R * 0.95f, 0xfff2ead2);
++        for (int i = 0; i < 5; i++) {
++            float a = -1.5708f + i * 1.25664f;
++            ssDisc(layer, rect, x + R * 0.5f * cosf(a), y + R * 0.5f * sinf(a), 1, 0xff8a7a58);
++        }
++        ssDisc(layer, rect, x, y, 1, 0xff8a7a58);
++        break;
++    }
++}
++
++static void ssFrame(lv_layer_t *layer, int32_t x, int32_t y, int32_t size, uint32_t color, int32_t width)
++{
++    lv_draw_rect_dsc_t frame;
++    lv_draw_rect_dsc_init(&frame);
++    frame.bg_opa = LV_OPA_TRANSP;
++    frame.border_color = lv_color_hex(color);
++    frame.border_width = width;
++    frame.radius = 3;
++    lv_area_t a = {x, y, x + size - 1, y + size - 1};
++    lv_draw_rect(layer, &frame, &a);
++}
++
++/**
++ * @brief draws the beach: the sea under it, a shell on each place (sliding, swapping or being washed away),
++ *        the cursor, the picked up shell's frame and the hint
++ */
++static void ssDrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(ss.board, &a);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    ssBox(layer, &rect, a.x1, a.y1, a.x2, a.y2, 0xff0e2a40, 3);
++    if (!ss.n)
++        return;
++    int32_t s = ss.size;
++    for (int r = 0; r < ss.n; r++)
++        for (int c = 0; c < ss.n; c++)
++            if ((r + c) % 2)
++                ssBox(layer, &rect, a.x1 + c * s, a.y1 + r * s, a.x1 + c * s + s - 1, a.y1 + r * s + s - 1, 0xff143650);
++    lv_area_t clip = layer->_clip_area, inside;
++    if (!lv_area_intersect(&inside, &clip, &a))
++        return;
++    layer->_clip_area = inside; // a shell that slides in from the top shows only on the beach
++    float R = s / 2.0f - 2;
++    bool swapping = ss.phase == 1 || ss.phase == 2;
++    for (int r = 0; r < ss.n; r++)
++        for (int c = 0; c < ss.n; c++) {
++            if (ss.cell[r][c] < 0)
++                continue;
++            float x = a.x1 + c * s + s / 2.0f, y = a.y1 + r * s + s / 2.0f - ss.off[r][c];
++            if (swapping) { // each of the two on its way from the other's place
++                float left = 1 - (float)ss.step / ssSwapSteps;
++                if (r == ss.ar && c == ss.ac)
++                    x += (ss.bc - ss.ac) * s * left, y += (ss.br - ss.ar) * s * left;
++                else if (r == ss.br && c == ss.bc)
++                    x += (ss.ac - ss.bc) * s * left, y += (ss.ar - ss.br) * s * left;
++            }
++            float size = R;
++            if (ss.phase == 3 && ss.gone[r][c]) { // paler and smaller until it is gone
++                size = R * (1 - (float)ss.step / ssFlashSteps);
++                ssDisc(layer, &rect, x, y, R * 0.9f, 0xff2c5a80);
++                if (size < 2)
++                    continue;
++            }
++            ssDrawShell(layer, &rect, ss.cell[r][c], x, y, size);
++        }
++    layer->_clip_area = clip;
++    if (ss.hintTicks && (ss.hintTicks / 8) % 2 == 0)
++        for (int i = 0; i < 4; i += 2)
++            ssFrame(layer, a.x1 + ss.hint[i + 1] * s, a.y1 + ss.hint[i] * s, s, 0xff67ea94, 2);
++    if (ss.phase == 0 && !ss.over)
++        ssFrame(layer, a.x1 + ss.curC * s, a.y1 + ss.curR * s, s, ss.picked ? 0xffffd640 : 0xffffffff, ss.picked ? 3 : 1);
++}
++
++static void closeSs(void)
++{
++    if (ss.dirty)
++        saveSs();
++    lv_timer_pause(ss.timer);
++    lv_obj_set_hidden(ss.panel, true);
++    lv_group_focus_obj(ssTile);
++}
++
++// shows a swap that makes a row for a few seconds
++static void ssShowHint(void)
++{
++    if (ss.phase != 0 || ss.over || !ss.n || !ssFindMove())
++        return;
++    ss.hintTicks = 96;
++    lv_obj_invalidate(ss.board);
++}
++
++static void ssAsk(lv_obj_t *back);
++
++/**
++ * @brief keys: the arrows (trackball, W A S D, H J K L) move the cursor; Enter or Space (the trackball press)
++ *        picks the shell under it up or puts it back, and with a shell picked up an arrow swaps it that way;
++ *        T shows a hint, N asks for a new game, Esc puts the shell back or closes. Right at the right side goes
++ *        to the buttons; on them the arrows go along them, Esc goes back
++ */
++static void ssKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    if (obj != ss.board && k && k < 0x80 && strchr("wasdtn", (int)k)) {
++        obj = ss.board;
++        lv_group_focus_obj(ss.board);
++    }
++    if (obj == ss.board) {
++        uint32_t arrow = gameArrow(key);
++        if (arrow == LV_KEY_LEFT || arrow == LV_KEY_RIGHT || arrow == LV_KEY_UP || arrow == LV_KEY_DOWN) {
++            int dr = arrow == LV_KEY_DOWN ? 1 : arrow == LV_KEY_UP ? -1 : 0;
++            int dc = arrow == LV_KEY_RIGHT ? 1 : arrow == LV_KEY_LEFT ? -1 : 0;
++            int r = ss.curR + dr, c = ss.curC + dc;
++            if (!ss.n || ss.over || r < 0 || c < 0 || r >= ss.n || c >= ss.n) {
++                if (key == LV_KEY_RIGHT && !ss.picked)
++                    lv_group_focus_obj(ss.close);
++            } else if (ss.picked) {
++                ssSwap(ss.curR, ss.curC, r, c);
++            } else if (ss.phase == 0) {
++                ss.curR = r, ss.curC = c;
++            }
++            lv_obj_invalidate(ss.board);
++        } else if (k == ' ' || key == LV_KEY_ENTER) {
++            if (ss.phase == 0 && !ss.over && ss.n)
++                ss.picked = !ss.picked;
++            lv_obj_invalidate(ss.board);
++        } else if (k == 't') {
++            ssShowHint();
++        } else if (k == 'n') {
++            ssAsk(ss.board);
++        } else if (key == LV_KEY_ESC) {
++            if (ss.picked) {
++                ss.picked = false;
++                lv_obj_invalidate(ss.board);
++            } else {
++                closeSs();
++            }
++        } else {
++            return;
++        }
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(ss.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        auto it = std::find(ss.chain.begin(), ss.chain.end(), obj);
++        if (it != ss.chain.end()) {
++            int32_t i = it - ss.chain.begin() + (key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++            if (i >= 0 && i < (int32_t)ss.chain.size())
++                lv_group_focus_obj(ss.chain[i]);
++        }
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++// the place under the pointer; false outside the beach
++static bool ssPlaceAt(int &r, int &c)
++{
++    lv_indev_t *indev = lv_indev_active();
++    if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER || !ss.n || !ss.size)
++        return false;
++    lv_point_t pt;
++    lv_indev_get_point(indev, &pt);
++    lv_area_t a;
++    lv_obj_get_coords(ss.board, &a);
++    if (pt.x < a.x1 || pt.y < a.y1)
++        return false;
++    c = (pt.x - a.x1) / ss.size, r = (pt.y - a.y1) / ss.size;
++    return r < ss.n && c < ss.n;
++}
++
++/**
++ * @brief touch: a tap on a shell picks it up, a tap on a shell beside the picked up one swaps the two (a tap
++ *        on the same one puts it back, one elsewhere picks that one up); a shell dragged to the place beside it
++ *        is swapped with the one there
++ */
++static void ssPointerEvent(lv_event_t *e)
++{
++    int r, c;
++    bool on = ssPlaceAt(r, c);
++    if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
++        ss.pressR = on ? r : -1, ss.pressC = on ? c : -1;
++        return;
++    }
++    lv_indev_t *indev = lv_indev_active();
++    if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER || ss.pressR < 0 || ss.phase != 0 || ss.over)
++        return;
++    int pr = ss.pressR, pc = ss.pressC;
++    ss.pressR = -1;
++    if (!on || (r == pr && c == pc)) {
++        if (!on) { // let go outside the beach: towards where
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(ss.board, &a);
++            r = pt.y < a.y1 ? pr - 1 : pt.y > a.y2 ? pr + 1 : pr;
++            c = pt.x < a.x1 ? pc - 1 : pt.x > a.x2 ? pc + 1 : pc;
++            if (r != pr && c != pc)
++                return;
++            ssSwap(pr, pc, r, c);
++        } else if (ss.picked && std::abs(ss.curR - r) + std::abs(ss.curC - c) == 1) {
++            ssSwap(ss.curR, ss.curC, r, c);
++        } else {
++            ss.picked = !(ss.picked && ss.curR == r && ss.curC == c);
++            ss.curR = r, ss.curC = c;
++        }
++    } else { // dragged: one place the way it went most
++        int dr = r - pr, dc = c - pc;
++        if (std::abs(dr) > std::abs(dc))
++            ssSwap(pr, pc, pr + (dr > 0 ? 1 : -1), pc);
++        else
++            ssSwap(pr, pc, pr, pc + (dc > 0 ? 1 : -1));
++    }
++    lv_obj_invalidate(ss.board);
++}
++
++static lv_obj_t *ssButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, ssKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++/**
++ * @brief the panel over the whole home panel: the beach on the left; on the right close, the score, the keys,
++ *        Hint and New
++ */
++static void createSs(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = ss.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_hidden(panel, true);
++
++    constexpr int32_t gap = 4, side = 66, b = 28;
++    ss.room = std::min(w - 3 * gap - side, h - 2 * gap);
++    lv_obj_t *board = ss.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_scrollable(board, false);
++    lv_obj_add_flag(board, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_LETTER_KEYS | LV_OBJ_FLAG_ARROW_KEYS));
++    lv_obj_add_event_cb(board, ssDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(board, ssPointerEvent, LV_EVENT_PRESSED, NULL);
++    lv_obj_add_event_cb(board, ssPointerEvent, LV_EVENT_RELEASED, NULL);
++    lv_obj_add_event_cb(board, ssKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    int32_t x = w - gap - side;
++    ss.close = ssButton(panel, "X", x, gap, side, b, [](lv_event_t *e) { closeSs(); });
++    ss.status = lv_label_create(panel);
++    lv_obj_set_width(ss.status, side);
++    lv_label_set_long_mode(ss.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(ss.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(ss.status, x, gap + b + 4);
++    ss.hintButton = ssButton(panel, _("Hint"), x, h - 2 * (gap + b), side, b, [](lv_event_t *e) {
++        ssShowHint();
++        lv_group_focus_obj(ss.board);
++    });
++    ss.newGame = ssButton(panel, _("New"), x, h - gap - b, side, b, [](lv_event_t *e) { ssAsk(ss.board); });
++    ss.chain = {board, ss.close, ss.hintButton, ss.newGame};
++    ss.pressR = -1;
++    ss.timer = lv_timer_create(ssTick, ssTickMs, NULL);
++    lv_timer_pause(ss.timer);
++}
++
++// shows the panel with the game, the beach as large as fits
++static void showSs(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border, h = lv_obj_get_height(home) - 2 * border;
++    constexpr int32_t gap = 4, side = 66;
++    ss.size = ss.n ? ss.room / ss.n : ss.room;
++    int32_t size = ss.n ? ss.size * ss.n : ss.room;
++    lv_obj_set_size(ss.board, size, size);
++    lv_obj_set_pos(ss.board, gap + (w - 3 * gap - side - size) / 2, (h - size) / 2);
++    lv_obj_set_hidden(ss.panel, false);
++    lv_obj_move_foreground(ss.panel);
++    lv_timer_resume(ss.timer);
++    ssShowStatus();
++    lv_group_focus_obj(ss.board);
++}
++
++// a new game: how large a beach; with a game going on, that one can be continued
++static void ssAsk(lv_obj_t *back)
++{
++    bool withContinue = ss.n && !ss.over;
++    std::vector<std::string> answers;
++    if (withContinue)
++        answers.push_back(_("Continue the game"));
++    answers.push_back(_("8 x 8"));
++    answers.push_back(_("9 x 9"));
++    answers.push_back(_("10 x 10"));
++    showChoice(_("Sea Shells"), withContinue ? _("Continue, or a new beach?") : _("How large a beach?"), answers,
++               withContinue ? 0 : ssSizeIndex(), [withContinue](int answer) {
++                   if (answer < 0)
++                       return;
++                   if (!(withContinue && answer == 0)) {
++                       ss.phase = 0;
++                       ssNewGame(8 + answer - withContinue);
++                   }
++                   showSs();
++               }, back);
++}
++
++static void openSs(void)
++{
++    if (!ss.panel) {
++        loadSs();
++        createSs();
++    }
++    if (ss.n && !ss.over)
++        showSs(); // the game that was going on
++    else
++        ssAsk(ssTile);
++}
++
++// the icon: a scallop, a fan of ribs with a wavy rim and its hinge at the bottom, in a 36 x 36 design
++static bool ssIconShape(float x, float y)
++{
++    if (x >= 13 && x < 23 && y >= 28.5f && y < 32) // the hinge
++        return true;
++    float dx = x - 18, dy = 29 - y, d = std::hypot(dx, dy);
++    if (dy <= 0 || d < 0.1f)
++        return false;
++    float angle = std::atan2(dx, dy); // 0 straight up
++    if (std::fabs(angle) > 1.05f)
++        return false;
++    float rim = 24 + 1.3f * std::cos(angle * 12); // five waves along the rim
++    if (d > rim)
++        return false;
++    // the grooves between the ribs, from a little above the hinge to the rim
++    float rib = std::fabs(std::remainder(angle + 0.2625f, 0.525f)) * d;
++    return d < 7 || rib > 0.9f;
++}
++
++static void createSsTile(void)
++{
++    static lv_image_dsc_t icon;
++    ssTile = createAppTile(shapeIcon(icon, ssIconShape), _("Sea Shells"), [](lv_event_t *e) { openSs(); });
++}
++
++#undef ss
++
+ // "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
+ // squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
+ // firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
+@@ -39568,6 +40315,7 @@
+     createHalmaButton();
+     createDgaTile();
+     createPzlTile();
++    createSsTile();
+     createBlocksTile();
+     createWarshipsTile();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
