@@ -1,0 +1,654 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -37742,6 +37742,642 @@
+ 
+ #undef rn
+ 
++// "Crossing": a hen crosses one field after another, from the grass at the bottom to the meadow at the top.
++// Between them lie roads, where a car or a lorry must not touch her, and streams, which she crosses on the
++// logs that float by: a log carries her along, the water and the edge of the field cost a life. Every field
++// is laid out anew, and they get quicker. Ten points for every strip reached, fifty times the field's number
++// for getting across; three lives; the best score is saved
++
++static const char *crsFile = "/prefs/uicrossing.dat";
++constexpr uint32_t crsTickMs = 33;
++constexpr int crsCell = 16;     // the height of a strip and the width of a hop, in pixels
++constexpr int crsMaxRows = 16, crsMaxThings = 6;
++constexpr float crsHopS = 0.09f; // how long the picture takes for a hop, in seconds
++
++// what a strip is
++enum : uint8_t { crsGrass, crsRoad, crsWater };
++
++struct CrsStrip {
++    uint8_t kind, count, tint;
++    int8_t dir;                    // its cars or logs go to the right (1) or to the left (-1)
++    float speed, len;              // pixels a second, the length of each in pixels
++    float loop, shift;             // they go round a loop this long (wider than the field), this far along now
++    float off[crsMaxThings];       // where each is on the loop
++};
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct CrossingState {
++    CrsStrip strip[crsMaxRows];    // from the top (0, the meadow) to the bottom (the start)
++    int rows;
++    float x;                       // the hen's middle, in pixels from the left of the field
++    int8_t row, face, reached;     // her strip, where she looks (0 up, 1 right, 2 down, 3 left), the highest strip yet
++    float fromX, fromY, hopT;      // the hop being drawn: from where, and how far it is (1: done)
++    float waitT;                   // seconds until the game goes on after a life lost or a field crossed
++    uint8_t waitKind;              // 0 nothing, 1 run over, 2 in the water, 3 across
++    float runS;                    // seconds played
++    uint32_t score, best;
++    uint8_t level, lives;
++    uint8_t phase;                 // 0 ready, 1 playing, 2 paused, 3 over
++    uint32_t overMs;               // since the end: a key only starts again after a moment
++    uint32_t lastTick;
++    lv_timer_t *timer;             // paused while the game is closed
++    lv_obj_t *panel, *field, *status, *close, *startButton;
++    std::vector<lv_obj_t *> chain; // the focus order
++    int32_t fw, fh;
++};
++static lv_obj_t *crsTile; // the app tile
++static CrossingState *crsStatePtr;
++#define crs (psramState(crsStatePtr))
++
++// a whole number from 0 to below n, different after every start
++static uint32_t crsRandom(uint32_t n)
++{
++#ifdef ESP_PLATFORM
++    return esp_random() % n;
++#else
++    static std::random_device rd;
++    return rd() % n;
++#endif
++}
++
++static void loadCrs(void)
++{
++    File file = fileSystem.open(crsFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        file.close();
++        unsigned best;
++        if (sscanf(head.c_str(), "%u", &best) == 1)
++            crs.best = best;
++    }
++}
++
++static void saveCrs(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(crsFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", crsFile);
++        return;
++    }
++    char buf[16];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u\n", (unsigned)crs.best);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++// the left end of a car or a log, in pixels from the left of the field
++static float crsLeft(const CrsStrip &s, int i)
++{
++    return fmodf(s.off[i] + s.shift, s.loop) - s.len;
++}
++
++// the hen back on the grass at the bottom, in the middle
++static void crsPlaceHen(void)
++{
++    crs.row = (int8_t)(crs.rows - 1);
++    crs.x = (crs.fw / crsCell / 2) * crsCell + crsCell / 2;
++    crs.face = 0;
++    crs.fromX = crs.x;
++    crs.fromY = crs.row;
++    crs.hopT = 1;
++}
++
++// a new field: from the bottom up, one to three strips of road or of stream in turn, grass between them.
++// Streams beside each other flow against each other, so that their logs keep coming past one another
++static void crsNewField(void)
++{
++    int level = crs.level;
++    float quick = std::min(2.2f, 1 + 0.1f * (level - 1));
++    for (int r = 0; r < crs.rows; r++)
++        crs.strip[r] = {};
++    int r = crs.rows - 2;
++    uint8_t kind = crsRandom(2) ? crsRoad : crsWater;
++    int8_t dir = crsRandom(2) ? 1 : -1;
++    while (r >= 1) {
++        for (int n = 1 + crsRandom(level < 2 ? 2 : 3); n > 0 && r >= 1; n--, r--) {
++            CrsStrip &s = crs.strip[r];
++            s.kind = kind;
++            s.dir = dir = (int8_t)(kind == crsWater ? -dir : crsRandom(2) ? 1 : -1);
++            s.tint = (uint8_t)crsRandom(4);
++            float room; // the least room between two of them
++            if (kind == crsRoad) {
++                s.len = crsRandom(10) < 3 ? 40 : 24; // a lorry or a car
++                s.speed = (20 + crsRandom(30)) * quick;
++                s.count = (uint8_t)(2 + crsRandom(level < 4 ? 2 : 3));
++                room = 3 * crsCell;
++            } else {
++                s.len = (3 + crsRandom(level < 3 ? 3 : 2)) * crsCell;
++                s.speed = (12 + crsRandom(18)) * std::min(1.6f, quick);
++                s.count = (uint8_t)(2 + crsRandom(2));
++                room = 2 * crsCell;
++            }
++            s.loop = std::max((float)crs.fw + s.len + 8, s.count * (s.len + room));
++            float each = s.loop / s.count, loose = std::min(40.0f, each - s.len - room);
++            for (int i = 0; i < s.count; i++)
++                s.off[i] = i * each + (loose >= 1 ? crsRandom((uint32_t)loose) : 0);
++            s.shift = crsRandom((uint32_t)s.loop);
++        }
++        if (r >= 1)
++            r--; // a strip of grass
++        kind = kind == crsRoad ? crsWater : crsRoad;
++    }
++    crs.reached = (int8_t)(crs.rows - 1);
++    crsPlaceHen();
++}
++
++static void resetCrs(void)
++{
++    crs.score = 0;
++    crs.level = 1;
++    crs.lives = 3;
++    crs.waitT = 0;
++    crs.waitKind = 0;
++    crs.runS = 0;
++    crs.phase = 0;
++    crsNewField();
++    if (crs.field)
++        lv_obj_invalidate(crs.field);
++}
++
++static void crsShowStatus(void)
++{
++    if (!crs.panel)
++        return;
++    static const char *phaseNames[] = {"Ready", "", "Paused", "The end"};
++    char buf[96];
++    lv_snprintf(buf, sizeof(buf), _("Score %u\nBest %u\nField %u\nLives %u\n%s"), (unsigned)crs.score, (unsigned)crs.best,
++                (unsigned)crs.level, (unsigned)crs.lives, _(phaseNames[crs.phase]));
++    lv_label_set_text(crs.status, buf);
++    lv_label_set_text(lv_obj_get_child(crs.startButton, 0),
++                      crs.phase == 1 ? _("Pause") : crs.phase == 3 ? _("Again") : _("Start"));
++}
++
++// starts a game, or goes on with it; false when it was going on already
++static bool crsStart(void)
++{
++    if (crs.phase == 1)
++        return false;
++    if (crs.phase == 3) {
++        if (crs.overMs < 600)
++            return true; // not straight into a new game with the key that was too late
++        resetCrs();
++    }
++    crs.phase = 1;
++    crs.lastTick = lv_tick_get();
++    crsShowStatus();
++    return true;
++}
++
++static void crsPause(void)
++{
++    if (crs.phase == 1) {
++        crs.phase = 2;
++        crsShowStatus();
++    } else {
++        crsStart();
++    }
++}
++
++// a life lost: run over (1) or in the water (2). With none left the game is over
++static void crsLose(uint8_t how)
++{
++    crs.waitKind = how;
++    crs.hopT = 1;
++    if (--crs.lives == 0) {
++        crs.phase = 3;
++        crs.overMs = 0;
++        if (crs.score > crs.best) {
++            crs.best = crs.score;
++            saveCrs();
++        }
++    } else {
++        crs.waitT = 0.9f;
++    }
++    crsShowStatus();
++}
++
++// a hop of one strip up or down or one hop's width aside; it also starts a game
++static void crsHop(int dx, int dy)
++{
++    if (crsStart())
++        return;
++    if (crs.waitKind)
++        return;
++    crs.fromX = crs.x;
++    crs.fromY = crs.row;
++    crs.hopT = 0;
++    crs.face = (int8_t)(dy < 0 ? 0 : dx > 0 ? 1 : dy > 0 ? 2 : 3);
++    crs.row = (int8_t)std::max(0, std::min(crs.rows - 1, crs.row + dy));
++    crs.x = std::max((float)crsCell / 2, std::min((float)crs.fw - crsCell / 2, crs.x + dx * crsCell));
++    if (crs.row < crs.reached) {
++        crs.reached = crs.row;
++        crs.score += 10;
++    }
++    if (crs.row == 0) { // across
++        crs.score += 50 * crs.level;
++        crs.waitKind = 3;
++        crs.waitT = 0.7f;
++    }
++    crsShowStatus();
++}
++
++static void crsTick(lv_timer_t *timer)
++{
++    if (crs.phase == 3) {
++        crs.overMs += crsTickMs;
++        return;
++    }
++    if (crs.phase != 1)
++        return;
++    // by the time that really went by, so that a slow picture does not slow the game
++    uint32_t ms = std::min((uint32_t)100, lv_tick_elaps(crs.lastTick));
++    crs.lastTick = lv_tick_get();
++    float dt = ms / 1000.0f;
++    crs.runS += dt;
++    for (int r = 0; r < crs.rows; r++) {
++        CrsStrip &s = crs.strip[r];
++        if (s.kind != crsGrass)
++            s.shift = fmodf(s.shift + s.dir * s.speed * dt + s.loop, s.loop);
++    }
++    if (crs.hopT < 1)
++        crs.hopT = std::min(1.0f, crs.hopT + dt / crsHopS);
++    if (crs.waitKind) {
++        if ((crs.waitT -= dt) <= 0) {
++            if (crs.waitKind == 3) {
++                crs.level++;
++                crsNewField();
++            } else {
++                crsPlaceHen();
++            }
++            crs.waitKind = 0;
++            crs.waitT = 0;
++            crsShowStatus();
++        }
++    } else {
++        const CrsStrip &s = crs.strip[crs.row];
++        if (s.kind == crsRoad) {
++            for (int i = 0; i < s.count; i++) {
++                float left = crsLeft(s, i);
++                if (left + 2 < crs.x + 5 && left + s.len - 2 > crs.x - 5) {
++                    crsLose(1);
++                    break;
++                }
++            }
++        } else if (s.kind == crsWater) {
++            bool afloat = false;
++            for (int i = 0; i < s.count; i++) {
++                float left = crsLeft(s, i);
++                if (crs.x >= left - 2 && crs.x <= left + s.len + 2)
++                    afloat = true;
++            }
++            if (afloat) { // the log carries her along, off the field too
++                float by = s.dir * s.speed * dt;
++                crs.x += by;
++                crs.fromX += by;
++                if (crs.x < 3 || crs.x > crs.fw - 3)
++                    crsLose(2);
++            } else {
++                crsLose(2);
++            }
++        }
++    }
++    lv_obj_invalidate(crs.field);
++}
++
++static void closeCrs(void)
++{
++    if (crs.phase == 1) {
++        crs.phase = 2;
++        crsShowStatus();
++    }
++    lv_timer_pause(crs.timer);
++    lv_obj_set_hidden(crs.panel, true);
++    lv_group_focus_obj(crsTile);
++}
++
++static void crsBox(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, float x1, float y1, float x2, float y2, uint32_t color,
++                   int32_t radius = 0)
++{
++    rect->bg_color = lv_color_hex(color);
++    rect->radius = radius;
++    lv_area_t a = {(int32_t)lroundf(x1), (int32_t)lroundf(y1), (int32_t)lroundf(x2), (int32_t)lroundf(y2)};
++    if (a.x2 < a.x1 || a.y2 < a.y1)
++        return;
++    lv_draw_rect(layer, rect, &a);
++}
++
++// a car or a lorry, its left end at x, its strip's top at y
++static void crsDrawCar(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, const CrsStrip &s, float x, float y)
++{
++    static const uint32_t tints[4] = {0xffd8483a, 0xff3a8ad8, 0xffe8b430, 0xff8a5ac8};
++    constexpr uint32_t glass = 0xffbfe0f0, wheel = 0xff18181c, lamp = 0xfffff0a0;
++    bool right = s.dir > 0;
++    if (s.len > 30) { // a lorry: its load behind, its cab in front
++        float load = right ? x : x + 13, cab = right ? x + 28 : x;
++        for (int i = 0; i < 3; i++) {
++            float wx = x + 4 + i * 14;
++            crsBox(layer, rect, wx, y + 1, wx + 4, y + 14, wheel, 1);
++        }
++        crsBox(layer, rect, load, y + 2, load + 26, y + 13, 0xffe6e2d6, 1);
++        crsBox(layer, rect, cab, y + 3, cab + 11, y + 12, tints[s.tint], 2);
++        float gx = right ? cab + 7 : cab + 2;
++        crsBox(layer, rect, gx, y + 5, gx + 2, y + 10, glass);
++        return;
++    }
++    crsBox(layer, rect, x + 3, y + 2, x + 7, y + 13, wheel, 1);
++    crsBox(layer, rect, x + 16, y + 2, x + 20, y + 13, wheel, 1);
++    crsBox(layer, rect, x, y + 3, x + 23, y + 12, tints[s.tint], 3);
++    float gx = right ? x + 13 : x + 6, lx = right ? x + 22 : x;
++    crsBox(layer, rect, gx, y + 5, gx + 4, y + 10, glass, 1);
++    crsBox(layer, rect, lx, y + 4, lx + 1, y + 5, lamp);
++    crsBox(layer, rect, lx, y + 10, lx + 1, y + 11, lamp);
++}
++
++// the hen from above, or what is left where she lost a life
++static void crsDrawHen(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, const lv_area_t &a)
++{
++    float x = a.x1 + crs.fromX + (crs.x - crs.fromX) * crs.hopT;
++    float y = a.y1 + (crs.fromY + (crs.row - crs.fromY) * crs.hopT) * crsCell + crsCell / 2.0f;
++    if (crs.waitKind == 2) { // rings on the water
++        crsBox(layer, rect, x - 7, y - 7, x + 7, y + 7, 0xff9cc4e8, LV_RADIUS_CIRCLE);
++        crsBox(layer, rect, x - 5, y - 5, x + 5, y + 5, 0xff2860a0, LV_RADIUS_CIRCLE);
++        crsBox(layer, rect, x - 2, y - 2, x + 2, y + 2, 0xff9cc4e8, LV_RADIUS_CIRCLE);
++        return;
++    }
++    static const int8_t ahead[4][2] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
++    float fx = ahead[crs.face][0], fy = ahead[crs.face][1];
++    uint32_t body = crs.waitKind == 1 ? 0xffd86a5a : 0xffece4d0;
++    crsBox(layer, rect, x - fx * 5 - 2.5f, y - fy * 5 - 2.5f, x - fx * 5 + 2.5f, y - fy * 5 + 2.5f, 0xffc8c0ac,
++           LV_RADIUS_CIRCLE);                                                                               // the tail
++    crsBox(layer, rect, x - fx - 5, y - fy - 5, x - fx + 5, y - fy + 5, body, LV_RADIUS_CIRCLE);            // the body
++    crsBox(layer, rect, x + fx * 7 - 1, y + fy * 7 - 1, x + fx * 7 + 1, y + fy * 7 + 1, 0xfff09a20);        // the beak
++    crsBox(layer, rect, x + fx * 4 - 3, y + fy * 4 - 3, x + fx * 4 + 3, y + fy * 4 + 3, 0xffffffff, LV_RADIUS_CIRCLE);
++    crsBox(layer, rect, x + fx * 3 - 1, y + fy * 3 - 1, x + fx * 3 + 1, y + fy * 3 + 1, 0xffd83030);        // the comb
++}
++
++/**
++ * @brief draws the field: the strips of grass, road and stream from the top down, the cars and the logs on
++ *        them, and the hen. Nothing is drawn outside the field, so what comes in from the side is cut there
++ */
++static void crsDrawField(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(crs.field, &a);
++    lv_area_t clip = layer->_clip_area;
++    if (!lv_area_intersect(&layer->_clip_area, &clip, &a)) {
++        layer->_clip_area = clip;
++        return;
++    }
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    int32_t fw = crs.fw;
++    for (int r = 0; r < crs.rows; r++) {
++        const CrsStrip &s = crs.strip[r];
++        float y = a.y1 + r * crsCell, bottom = y + crsCell - 1;
++        if (s.kind == crsGrass) {
++            crsBox(layer, &rect, a.x1, y, a.x2, bottom, r == 0 ? 0xff5a9c46 : 0xff3d7a34);
++            for (int i = 0; i < 6; i++) {
++                float tx = a.x1 + (r * 53 + i * 97 + i * i * 11) % (fw - 4);
++                if (r == 0) // flowers in the meadow
++                    crsBox(layer, &rect, tx, y + 3 + (i * 5) % 9, tx + 2, y + 5 + (i * 5) % 9, i % 2 ? 0xfff4e070 : 0xfff4f4f0);
++                else
++                    crsBox(layer, &rect, tx, y + 3 + (i * 7) % 9, tx + 1, y + 6 + (i * 7) % 9, 0xff2f6428);
++            }
++        } else if (s.kind == crsRoad) {
++            crsBox(layer, &rect, a.x1, y, a.x2, bottom, 0xff38383e);
++            if (crs.strip[r - 1].kind == crsRoad) { // the line between two lanes
++                for (int32_t lx = 4; lx < fw; lx += 24)
++                    crsBox(layer, &rect, a.x1 + lx, y, a.x1 + lx + 10, y, 0xffb8b8b0);
++            } else {
++                crsBox(layer, &rect, a.x1, y, a.x2, y, 0xff808088);
++            }
++            if (crs.strip[r + 1].kind != crsRoad)
++                crsBox(layer, &rect, a.x1, bottom, a.x2, bottom, 0xff808088);
++            for (int i = 0; i < s.count; i++)
++                crsDrawCar(layer, &rect, s, a.x1 + crsLeft(s, i), y);
++        } else {
++            crsBox(layer, &rect, a.x1, y, a.x2, bottom, 0xff2860a0);
++            int32_t drift = (int32_t)(crs.runS * 6) * s.dir;
++            for (int i = 0; i < 4; i++) { // ripples going with the stream
++                int32_t rx = ((r * 71 + i * 67 + drift) % fw + fw) % fw;
++                float ry = y + 2 + (i * 5 + r) % 12;
++                crsBox(layer, &rect, a.x1 + rx, ry, a.x1 + rx + 7, ry, 0xff4f86c0);
++            }
++            for (int i = 0; i < s.count; i++) {
++                float x = a.x1 + crsLeft(s, i), end = x + s.len - 1;
++                crsBox(layer, &rect, x, y + 3, end, y + 12, 0xff8a5a30, 5);
++                crsBox(layer, &rect, x + 6, y + 5, end - 9, y + 5, 0xffa87444);
++                crsBox(layer, &rect, x + 9, y + 9, end - 12, y + 9, 0xff6e4524);
++                crsBox(layer, &rect, end - 5, y + 5, end - 2, y + 10, 0xffc89a62, 2); // its sawn end
++            }
++        }
++    }
++    crsDrawHen(layer, &rect, a);
++    layer->_clip_area = clip;
++}
++
++/**
++ * @brief keys: the arrows (the trackball, W A S D, H J K L) hop; any of them, and Enter (the trackball press)
++ *        or Space, starts a game; P pauses, Esc closes. While no game goes on the trackball goes to the
++ *        buttons; on them the arrows go along them, Esc goes back
++ */
++static void crsKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    // the letters act on the field also when one of the buttons has the focus
++    if (obj != crs.field && k && k < 0x80 && strchr("wasdp ", (int)k)) {
++        obj = crs.field;
++        lv_group_focus_obj(crs.field);
++    }
++    if (obj == crs.field) {
++        uint32_t arrow = gameArrow(key);
++        bool isArrow = arrow == LV_KEY_LEFT || arrow == LV_KEY_RIGHT || arrow == LV_KEY_UP || arrow == LV_KEY_DOWN;
++        if (isArrow && key == arrow && crs.phase != 1)
++            lv_group_focus_obj(crs.close); // the trackball goes to the buttons while no game goes on
++        else if (arrow == LV_KEY_LEFT)
++            crsHop(-1, 0);
++        else if (arrow == LV_KEY_RIGHT)
++            crsHop(1, 0);
++        else if (arrow == LV_KEY_UP)
++            crsHop(0, -1);
++        else if (arrow == LV_KEY_DOWN)
++            crsHop(0, 1);
++        else if (key == LV_KEY_ENTER || k == ' ')
++            crsStart();
++        else if (k == 'p')
++            crsPause();
++        else if (key == LV_KEY_ESC)
++            closeCrs();
++        else
++            return;
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(crs.field);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        auto it = std::find(crs.chain.begin(), crs.chain.end(), obj);
++        if (it != crs.chain.end()) {
++            int32_t i = it - crs.chain.begin() + (key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++            if (i >= 0 && i < (int32_t)crs.chain.size())
++                lv_group_focus_obj(crs.chain[i]);
++        }
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *crsButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t onClick)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, onClick, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, crsKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++/**
++ * @brief Crossing over the whole home panel: the field on the left, as many strips as fit; close, the score,
++ *        the keys and start / pause on the right
++ */
++static void createCrossing(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = crs.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, side = 66, bh = 28;
++    int32_t roomW = w - 3 * gap - side, roomH = h - 2 * gap;
++    crs.rows = std::min((int)crsMaxRows, (int)(roomH / crsCell));
++    crs.fw = roomW / crsCell * crsCell;
++    crs.fh = crs.rows * crsCell;
++    lv_obj_t *field = crs.field = lv_obj_create(panel);
++    lv_obj_remove_style_all(field);
++    lv_obj_set_pos(field, gap + (roomW - crs.fw) / 2, gap + (roomH - crs.fh) / 2);
++    lv_obj_set_size(field, crs.fw, crs.fh);
++    lv_obj_set_scrollable(field, false);
++    lv_obj_set_clickable(field, true);
++    lv_obj_add_event_cb(field, crsDrawField, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        field,
++        [](lv_event_t *e) {
++            // a touch hops towards it: up, down or aside, whichever it is farthest from the hen; Enter comes
++            // as a key
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++                return;
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(crs.field, &a);
++            float dx = pt.x - (a.x1 + crs.x), dy = pt.y - (a.y1 + crs.row * crsCell + crsCell / 2.0f);
++            if (fabsf(dx) > fabsf(dy))
++                crsHop(dx > 0 ? 1 : -1, 0);
++            else
++                crsHop(0, dy > 0 ? 1 : -1);
++        },
++        LV_EVENT_PRESSED, NULL);
++    lv_obj_add_event_cb(field, crsKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(field, (lv_obj_flag_t)(LV_OBJ_FLAG_LETTER_KEYS | LV_OBJ_FLAG_ARROW_KEYS));
++    lv_group_add_obj(lv_group_get_default(), field);
++
++    // right of the field: close, the score, the keys and start / pause
++    int32_t x = gap + roomW + gap, sw = w - x - gap;
++    crs.close = crsButton(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closeCrs(); });
++    crs.status = lv_label_create(panel);
++    lv_obj_set_width(crs.status, sw);
++    lv_label_set_long_mode(crs.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(crs.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(crs.status, x + 2, gap + bh + 4);
++    lv_obj_t *help = lv_label_create(panel);
++    lv_obj_set_width(help, sw);
++    lv_label_set_long_mode(help, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(help, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(help, lv_color_hex(0xff9aa3ad), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(help, _("W A S D:\nhop\nP: pause"));
++    lv_obj_set_pos(help, x + 2, gap + bh + 90);
++    crs.startButton = crsButton(panel, "", x, h - gap - bh, sw, bh, [](lv_event_t *e) {
++        crsPause();
++        lv_group_focus_obj(crs.field);
++    });
++
++    crs.chain = {field, crs.close, crs.startButton};
++    loadCrs();
++    resetCrs();
++    crs.timer = lv_timer_create(crsTick, crsTickMs, NULL);
++    lv_timer_pause(crs.timer);
++}
++
++static void openCrossing(void)
++{
++    if (!crs.panel)
++        createCrossing();
++    lv_obj_set_hidden(crs.panel, false);
++    lv_obj_move_foreground(crs.panel);
++    lv_timer_resume(crs.timer);
++    crsShowStatus();
++    lv_group_focus_obj(crs.field);
++}
++
++// the icon: a hen from the side, in a 36 x 36 design
++static bool crsIconShape(float x, float y)
++{
++    if (std::hypot((x - 16.5f) / 10.5f, (y - 21.5f) / 7.0f) < 1) // the body
++        return true;
++    if (std::hypot(x - 26.5f, y - 10.5f) < 4.2f) // the head
++        return true;
++    if (std::hypot(x - 25, y - 5.5f) < 1.7f || std::hypot(x - 27.8f, y - 5.8f) < 1.6f) // the comb
++        return true;
++    if (x >= 30 && x <= 34.5f && fabsf(y - 11.2f) < (34.5f - x) * 0.5f) // the beak
++        return true;
++    // the neck, the tail and the legs as strokes: x1, y1, x2, y2, half their width
++    static const float strokes[][5] = {
++        {22.5f, 18, 26, 12.5f, 3.2f}, {8.5f, 19.5f, 4.5f, 11, 1.9f}, {10.5f, 18, 8.5f, 9.5f, 1.6f},
++        {14, 27, 14, 32.5f, 0.9f},    {14, 32.5f, 17, 32.5f, 0.9f},  {20, 27, 20, 32.5f, 0.9f},
++        {20, 32.5f, 23, 32.5f, 0.9f},
++    };
++    for (auto &s : strokes) {
++        float vx = s[2] - s[0], vy = s[3] - s[1], wx = x - s[0], wy = y - s[1];
++        float along = std::max(0.0f, std::min(1.0f, (wx * vx + wy * vy) / (vx * vx + vy * vy)));
++        if (std::hypot(wx - along * vx, wy - along * vy) < s[4])
++            return true;
++    }
++    return false;
++}
++
++static void createCrossingTile(void)
++{
++    static lv_image_dsc_t icon;
++    crsTile = createAppTile(shapeIcon(icon, crsIconShape), _("Crossing"), [](lv_event_t *e) { openCrossing(); });
++}
++
++#undef crs
++
+ // "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
+ // squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
+ // firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
+@@ -43180,6 +43816,7 @@
+     createBubTile();
+     createMzTile();
+     createTrackRunnerTile();
++    createCrossingTile();
+     createBlocksTile();
+     createWarshipsTile();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
