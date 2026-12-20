@@ -1,0 +1,891 @@
+diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -38378,6 +38378,879 @@
+ 
+ #undef crs
+ 
++// "Tumbler": a block of one by one by two squares is tipped over floating squares, standing up, lying down
++// and rolling over its long side, until it stands up on the goal and drops through it. Over the edge it
++// falls, and the level starts again. Thin floor breaks under the block standing up; switches bring and take
++// bridges, some only under the block standing on them. The levels are in a text file on the SD card,
++// /.WSHTF-firmware-data/.WSHTF-app-data/Tumbler/levels.txt, made with the built-in levels when it is missing
++// and read again every time the game is opened, so that levels can be changed and added there. The fewest
++// moves of every level and the level played last are saved
++
++static const char *tmbFile = "/prefs/uitumbler.dat";
++static const char *tmbDir = "/.WSHTF-firmware-data/.WSHTF-app-data/Tumbler";
++static const char *tmbLevelsFile = "/.WSHTF-firmware-data/.WSHTF-app-data/Tumbler/levels.txt";
++constexpr uint32_t tmbTickMs = 33;
++constexpr int tmbMaxW = 24, tmbMaxH = 16, tmbMaxLevels = 200;
++constexpr size_t tmbMaxFile = 64 * 1024;
++constexpr float tmbFallS = 0.55f, tmbDropS = 0.6f; // how long a fall and the drop through the goal take
++
++// the built-in levels, also what levels.txt is made with
++static const char *tmbBuiltinLevels = R"TMB(; Tumbler levels. Edit this file, add your own, then open Tumbler again.
++; A level starts with a line "level <its name>", then its rows of squares:
++;   .  nothing (a space is nothing too)   #  floor
++;   S  the start (the block stands here)  G  the goal: stand the block up on it
++;   ~  thin floor: it breaks under the block standing up, lying on it is fine
++;   1 to 8  a switch for the bridges a to h (1 for a, 2 for b, and so on)
++;   a to h  a bridge that is away at the start, A to H one that is there
++; A switch is pressed by any part of the block and turns its bridges over.
++; A line "switch <n> hard" makes switch n react only to the block standing on it,
++; "switch <n> open" or "switch <n> close" makes it only bring or only take its bridges.
++; Lines starting with ; are notes. At most 24 squares wide and 16 rows.
++
++level First steps
++#S#
++###
++#G#
++
++level Corner
++####G
++###..
++#S#..
++
++level Long way round
++....#G
++..#S##
++######
++###...
++##....
++
++level Two rooms
++##S....###
++##.....###
++########..
++.....###..
++.....G#...
++
++level Thin floor
++S......
++#.###..
++#.###..
++####~..
++....~##
++G##.###
++.######
++
++level Mind the cracks
++......####
++##....####
++##.####..#
++###~###..G
++.##..#...#
++.######S##
++
++level First switch
++...a##.S
++..####.#
++###.####
++#a#..###
++G......1
++
++level Three bridges
++.##a####..
++####...a..
++.###...a##
++..###..###
++..##S..###
++...#.....#
++.1##.....G
++
++level Heavy press
++###.....
++#G#.....
++#a......
++a###.##.
++..#####a
++....####
++.....#S#
++.....1..
++switch 1 hard
++
++level Cracks and a bridge
++........###
++........###
++.........##
++1.##~###.##
++#####.####.
++###.#S###a.
++.##......G.
++
++level Two switches
++........a#.
++G####...#2#
++b1.###b.S##
++...b##b#.##
++......####b
++
++level Everything at once
++.......#a.
++....#####~
++...###.S##
++...#.a.###
++G..#....#.
++###1....#.
++b#a....2#.
++~##....##.
++switch 1 hard
++
++level The long climb
++.......2..
++..~#a..#..
++..##b1.#..
++..b.#.####
++..#.##..##
++~~#####.##
++b#~.######
++b##S..G...
++switch 1 hard
++)TMB";
++
++struct TmbLevel {
++    std::string name;
++    uint8_t w, h;
++    std::string squares;  // w * h, row by row: . # S G ~ 1-8 a-h A-H
++    uint8_t hard;         // the switches that react only to the block standing on them, bit n-1 for switch n
++    uint8_t mode[8];      // 0 turns its bridges over, 1 only brings them, 2 only takes them
++};
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct TumblerState {
++    std::vector<TmbLevel> levels;
++    std::vector<std::pair<std::string, uint16_t>> best; // the fewest moves, by the level's name
++    std::string note;                                    // what was wrong with the level file, or empty
++    int cur;                                             // the level being played
++    int8_t x, y, lie;    // the block: its square nearest the top left; 0 standing, 1 lying along a row, 2 along a column
++    uint8_t bridges;     // the bridges that are there now, bit 0 for a
++    int8_t brokeX, brokeY; // the thin floor that broke (-1: none)
++    uint16_t moves;
++    uint8_t phase;       // 0 playing, 1 falling, 2 dropping through the goal
++    float animT;         // seconds into the fall or the drop
++    bool allDone;        // the last level was solved
++    uint32_t lastTick;
++    lv_timer_t *timer;   // paused while the game is closed
++    lv_obj_t *panel, *field, *status, *help, *noteLabel, *close, *prev, *next, *again;
++    std::vector<lv_obj_t *> chain; // the focus order
++    int32_t fw, fh;
++};
++static lv_obj_t *tmbTile; // the app tile
++static TumblerState *tmbStatePtr;
++#define tmb (psramState(tmbStatePtr))
++
++/**
++ * @brief reads levels in the form of levels.txt (see the notes at its top); levels with a mistake are left
++ *        out and the first mistake is put in note
++ */
++static std::vector<TmbLevel> tmbParse(const char *text, std::string &note)
++{
++    std::vector<TmbLevel> levels;
++    std::vector<std::string> rows;
++    TmbLevel lv = {};
++    bool open = false;
++    int skipped = 0, number = 0;
++    auto mistake = [&](const char *what) {
++        if (note.empty()) {
++            char buf[96];
++            lv_snprintf(buf, sizeof(buf), _("Level %d (%s): %s"), number, lv.name.c_str(), what);
++            note = buf;
++        }
++        skipped++;
++    };
++    auto finish = [&]() {
++        if (!open)
++            return;
++        open = false;
++        size_t w = 0;
++        for (auto &r : rows)
++            w = std::max(w, r.size());
++        if (rows.empty())
++            return mistake(_("no squares"));
++        if (w > tmbMaxW || rows.size() > tmbMaxH)
++            return mistake(_("too big"));
++        lv.w = (uint8_t)w;
++        lv.h = (uint8_t)rows.size();
++        lv.squares.clear();
++        int starts = 0, goals = 0;
++        for (auto &r : rows) {
++            for (size_t i = 0; i < w; i++) {
++                char c = i < r.size() ? r[i] : '.';
++                if (c == ' ')
++                    c = '.';
++                if (!strchr(".#SG~", c) && !(c >= '1' && c <= '8') && !(c >= 'a' && c <= 'h') && !(c >= 'A' && c <= 'H')) {
++                    std::string what = std::string(_("unknown square ")) + "'" + c + "'";
++                    return mistake(what.c_str());
++                }
++                starts += c == 'S';
++                goals += c == 'G';
++                lv.squares += c;
++            }
++        }
++        if (starts != 1)
++            return mistake(starts ? _("more than one start S") : _("no start S"));
++        if (goals != 1)
++            return mistake(goals ? _("more than one goal G") : _("no goal G"));
++        if ((int)levels.size() < tmbMaxLevels)
++            levels.push_back(lv);
++    };
++    auto begin = [&](const std::string &name) {
++        finish();
++        rows.clear();
++        lv = {};
++        number++;
++        lv.name = name.empty() ? std::string(_("Level ")) + std::to_string(number) : name;
++        open = true;
++    };
++    const char *p = text;
++    while (*p) {
++        const char *end = strchr(p, '\n');
++        std::string line(p, end ? end - p : strlen(p));
++        p = end ? end + 1 : p + line.size();
++        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
++            line.pop_back();
++        size_t first = line.find_first_not_of(" \t");
++        if (first == std::string::npos || line[first] == ';')
++            continue;
++        if (line.compare(0, 5, "level") == 0 && (line.size() == 5 || line[5] == ' ' || line[5] == '\t')) {
++            size_t n = line.find_first_not_of(" \t", 5);
++            begin(n == std::string::npos ? "" : line.substr(n));
++        } else if (line.compare(0, 6, "switch") == 0 && (line.size() == 6 || line[6] == ' ')) {
++            if (!open)
++                begin("");
++            int n = atoi(line.c_str() + 6);
++            if (n >= 1 && n <= 8) {
++                if (line.find("hard") != std::string::npos)
++                    lv.hard |= 1 << (n - 1);
++                lv.mode[n - 1] = line.find("open") != std::string::npos ? 1 : line.find("close") != std::string::npos ? 2 : 0;
++            }
++        } else {
++            if (!open)
++                begin("");
++            rows.push_back(line);
++        }
++    }
++    finish();
++    if (skipped && !note.empty()) {
++        char buf[32];
++        lv_snprintf(buf, sizeof(buf), _(", %d left out"), skipped);
++        note += buf;
++    }
++    return levels;
++}
++
++/**
++ * @brief the levels from levels.txt on the SD card (written with the built-in levels when it is missing),
++ *        or the built-in levels when there is no card or no good level in the file
++ */
++static void tmbLoadLevels(void)
++{
++    tmb.note.clear();
++    std::string text;
++    IStorage *sd = sdCard();
++    if (sd && sdAppDir(tmbDir)) {
++        if (!sd->exists(tmbLevelsFile)) {
++            auto out = sd->open(tmbLevelsFile, OpenMode::Write);
++            if (!out || !out->print(tmbBuiltinLevels))
++                ILOG_ERROR("cannot write %s", tmbLevelsFile);
++        }
++        auto in = sd->open(tmbLevelsFile, OpenMode::Read);
++        if (in) {
++            uint64_t size = in->size();
++            if (size > tmbMaxFile) {
++                tmb.note = _("levels.txt is too big");
++            } else {
++                text.resize((size_t)size);
++                if (size && in->read(&text[0], (uint32_t)size) != (int32_t)size) {
++                    text.clear();
++                    tmb.note = _("levels.txt cannot be read");
++                }
++            }
++        }
++    }
++    tmb.levels.clear();
++    if (!text.empty())
++        tmb.levels = tmbParse(text.c_str(), tmb.note);
++    if (tmb.levels.empty()) {
++        if (!text.empty() && tmb.note.empty())
++            tmb.note = _("No levels in levels.txt");
++        std::string unused;
++        tmb.levels = tmbParse(tmbBuiltinLevels, unused);
++        if (!tmb.note.empty())
++            tmb.note += _(": the built-in levels");
++    }
++}
++
++static void tmbLoad(void)
++{
++    tmb.best.clear();
++    File file = fileSystem.open(tmbFile, "r");
++    if (!file)
++        return;
++    String head = file.readStringUntil('\n');
++    tmb.cur = std::max(0, atoi(head.c_str()));
++    while (file.available()) {
++        String line = file.readStringUntil('\n');
++        int space = line.indexOf(' ');
++        int moves = atoi(line.c_str());
++        if (space > 0 && moves > 0)
++            tmb.best.emplace_back(std::string(line.c_str() + space + 1), (uint16_t)moves);
++    }
++    file.close();
++}
++
++static void tmbSave(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(tmbFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", tmbFile);
++        return;
++    }
++    std::string out = std::to_string(tmb.cur) + "\n";
++    for (auto &b : tmb.best)
++        out += std::to_string(b.second) + " " + b.first + "\n";
++    file.write((const uint8_t *)out.data(), out.size());
++    file.close();
++}
++
++static uint16_t tmbBest(void)
++{
++    for (auto &b : tmb.best)
++        if (b.first == tmb.levels[tmb.cur].name)
++            return b.second;
++    return 0;
++}
++
++// the square at x, y with the bridges as they are now: '.' for nothing
++static char tmbAt(int x, int y)
++{
++    const TmbLevel &lv = tmb.levels[tmb.cur];
++    if (x < 0 || y < 0 || x >= lv.w || y >= lv.h)
++        return '.';
++    char c = lv.squares[y * lv.w + x];
++    if (c >= 'a' && c <= 'h')
++        return tmb.bridges >> (c - 'a') & 1 ? c : '.';
++    if (c >= 'A' && c <= 'H')
++        return tmb.bridges >> (c - 'A') & 1 ? c : '.';
++    return c;
++}
++
++static void tmbShowStatus(void)
++{
++    if (!tmb.panel)
++        return;
++    char buf[160], best[16] = "-";
++    uint16_t b = tmbBest();
++    if (b)
++        lv_snprintf(best, sizeof(best), "%u", (unsigned)b);
++    lv_snprintf(buf, sizeof(buf), _("Level %d of %d\n%s\nMoves %u\nFewest %s%s"), tmb.cur + 1, (int)tmb.levels.size(),
++                tmb.levels[tmb.cur].name.c_str(), (unsigned)tmb.moves, best, tmb.allDone ? _("\nAll levels done!") : "");
++    lv_label_set_text(tmb.status, buf);
++    lv_label_set_text(tmb.help, _("R: again\nN B: level"));
++    // the keys or the note below it, down to the buttons
++    lv_obj_update_layout(tmb.status);
++    int32_t top = lv_obj_get_y(tmb.status) + lv_obj_get_height(tmb.status) + 6;
++    lv_obj_set_y(tmb.help, top);
++    lv_obj_set_height(tmb.help, std::max((int32_t)14, lv_obj_get_y(tmb.prev) - 4 - top));
++}
++
++// the level from the start: the block standing on S, the bridges as the level has them
++static void tmbRestart(void)
++{
++    const TmbLevel &lv = tmb.levels[tmb.cur];
++    tmb.bridges = 0;
++    for (int i = 0; i < lv.w * lv.h; i++) {
++        char c = lv.squares[i];
++        if (c == 'S') {
++            tmb.x = (int8_t)(i % lv.w);
++            tmb.y = (int8_t)(i / lv.w);
++        } else if (c >= 'A' && c <= 'H') {
++            tmb.bridges |= 1 << (c - 'A');
++        }
++    }
++    tmb.lie = 0;
++    tmb.brokeX = tmb.brokeY = -1;
++    tmb.moves = 0;
++    tmb.phase = 0;
++    tmb.animT = 0;
++    if (tmb.field)
++        lv_obj_invalidate(tmb.field);
++    tmbShowStatus();
++}
++
++static void tmbGoTo(int level)
++{
++    int n = (int)tmb.levels.size();
++    tmb.cur = (level % n + n) % n;
++    tmb.allDone = false;
++    tmbSave();
++    tmbRestart();
++}
++
++// the squares under the block
++static int tmbCells(int8_t cx[2], int8_t cy[2])
++{
++    cx[0] = cx[1] = tmb.x;
++    cy[0] = cy[1] = tmb.y;
++    if (tmb.lie == 1)
++        cx[1]++;
++    else if (tmb.lie == 2)
++        cy[1]++;
++    return tmb.lie ? 2 : 1;
++}
++
++static bool tmbHeld(void)
++{
++    int8_t cx[2], cy[2];
++    int n = tmbCells(cx, cy);
++    for (int i = 0; i < n; i++)
++        if (tmbAt(cx[i], cy[i]) == '.')
++            return false;
++    return true;
++}
++
++// tips the block over one way: dx, dy is -1, 0 or 1
++static void tmbRoll(int dx, int dy)
++{
++    if (tmb.phase)
++        return;
++    int x = tmb.x, y = tmb.y, lie = tmb.lie;
++    if (lie == 0) {
++        if (dx)
++            x += dx > 0 ? 1 : -2, lie = 1;
++        else
++            y += dy > 0 ? 1 : -2, lie = 2;
++    } else if (lie == 1) {
++        if (dx)
++            x += dx > 0 ? 2 : -1, lie = 0;
++        else
++            y += dy;
++    } else {
++        if (dy)
++            y += dy > 0 ? 2 : -1, lie = 0;
++        else
++            x += dx;
++    }
++    tmb.x = (int8_t)x;
++    tmb.y = (int8_t)y;
++    tmb.lie = (int8_t)lie;
++    lv_obj_set_hidden(tmb.noteLabel, true);
++    tmb.moves = (uint16_t)std::min(9999, tmb.moves + 1);
++    tmb.allDone = false;
++    lv_obj_invalidate(tmb.field);
++    if (!tmbHeld()) {
++        tmb.phase = 1;
++    } else if (lie == 0 && tmbAt(x, y) == '~') {
++        tmb.brokeX = (int8_t)x;
++        tmb.brokeY = (int8_t)y;
++        tmb.phase = 1;
++    } else if (lie == 0 && tmbAt(x, y) == 'G') {
++        tmb.phase = 2;
++    } else {
++        // the switches under it
++        const TmbLevel &lv = tmb.levels[tmb.cur];
++        int8_t cx[2], cy[2];
++        int n = tmbCells(cx, cy);
++        for (int i = 0; i < n; i++) {
++            char c = tmbAt(cx[i], cy[i]);
++            if (c < '1' || c > '8')
++                continue;
++            int s = c - '1';
++            if (lv.hard >> s & 1 && lie)
++                continue;
++            uint8_t bit = 1 << s;
++            tmb.bridges = lv.mode[s] == 1 ? tmb.bridges | bit : lv.mode[s] == 2 ? tmb.bridges & ~bit : tmb.bridges ^ bit;
++        }
++        if (!tmbHeld()) // a bridge went away under it
++            tmb.phase = 1;
++    }
++    if (tmb.phase) {
++        tmb.animT = 0;
++        tmb.lastTick = lv_tick_get();
++    }
++    tmbShowStatus();
++}
++
++static void tmbTick(lv_timer_t *timer)
++{
++    if (!tmb.phase)
++        return;
++    uint32_t ms = std::min((uint32_t)100, lv_tick_elaps(tmb.lastTick));
++    tmb.lastTick = lv_tick_get();
++    tmb.animT += ms / 1000.0f;
++    lv_obj_invalidate(tmb.field);
++    if (tmb.phase == 1 && tmb.animT >= tmbFallS) {
++        tmbRestart();
++    } else if (tmb.phase == 2 && tmb.animT >= tmbDropS) {
++        const std::string &name = tmb.levels[tmb.cur].name;
++        bool found = false;
++        for (auto &b : tmb.best) {
++            if (b.first == name) {
++                b.second = std::min(b.second, tmb.moves);
++                found = true;
++            }
++        }
++        if (!found)
++            tmb.best.emplace_back(name, tmb.moves);
++        if (tmb.cur + 1 < (int)tmb.levels.size()) {
++            tmbGoTo(tmb.cur + 1);
++        } else {
++            tmbSave();
++            tmbRestart();
++            tmb.allDone = true;
++            tmbShowStatus();
++        }
++    }
++}
++
++static void closeTmb(void)
++{
++    lv_timer_pause(tmb.timer);
++    lv_obj_set_hidden(tmb.panel, true);
++    lv_group_focus_obj(tmbTile);
++}
++
++static void tmbBox(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, float x1, float y1, float x2, float y2, uint32_t color,
++                   int32_t radius = 0)
++{
++    rect->bg_color = lv_color_hex(color);
++    rect->radius = radius;
++    lv_area_t a = {(int32_t)lroundf(x1), (int32_t)lroundf(y1), (int32_t)lroundf(x2), (int32_t)lroundf(y2)};
++    if (a.x2 < a.x1 || a.y2 < a.y1)
++        return;
++    lv_draw_rect(layer, rect, &a);
++}
++
++/**
++ * @brief draws the level seen from above and a little from the front: every square a slab with its side
++ *        below it, the rows from the back to the front, and the block (as tall as it stands) among them, so
++ *        that a falling block goes behind the rows in front of it
++ */
++static void tmbDrawField(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(tmb.field, &a);
++    lv_area_t clip = layer->_clip_area;
++    if (!lv_area_intersect(&layer->_clip_area, &clip, &a)) {
++        layer->_clip_area = clip;
++        return;
++    }
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    const TmbLevel &lv = tmb.levels[tmb.cur];
++    // a square c pixels, a unit of height rise pixels, a slab side pixels thick
++    float c = std::min(22.0f, std::min((float)tmb.fw / lv.w, tmb.fh / (lv.h + 1.45f)));
++    float rise = c * 0.6f, side = std::max(2.0f, c * 0.25f);
++    float ox = a.x1 + (tmb.fw - c * lv.w) / 2, oy = a.y1 + (tmb.fh - c * lv.h - 2 * rise - side) / 2 + 2 * rise;
++
++    // the block: where it is, how tall it is, how far it has sunk
++    int8_t cx[2], cy[2];
++    int n = tmbCells(cx, cy);
++    float bx1 = ox + cx[0] * c, by1 = oy + cy[0] * c, bx2 = ox + (cx[n - 1] + 1) * c - 1, by2 = oy + (cy[n - 1] + 1) * c - 1;
++    float tall = (tmb.lie ? 1 : 2) * rise, sink = 0;
++    if (tmb.phase == 1) {
++        float t = tmb.animT / tmbFallS;
++        sink = t * t * 4 * c;
++    } else if (tmb.phase == 2) {
++        tall *= std::max(0.0f, 1 - tmb.animT / tmbDropS); // it goes down through the goal
++    }
++    int blockRow = cy[n - 1] + (int)(sink / c);
++    auto drawBlock = [&]() {
++        if (tall <= 0.5f)
++            return;
++        float top = by1 - tall + sink, bottom = by2 + sink;
++        bool falling = tmb.phase == 1;
++        tmbBox(layer, &rect, bx1, top, bx2, bottom, falling ? 0xff7a2a22 : 0xff9c2e26, 2);          // its front
++        tmbBox(layer, &rect, bx1, top, bx2, by2 - tall + sink, falling ? 0xffb2453a : 0xffd9584a, 2); // its top
++        tmbBox(layer, &rect, bx1 + 2, top + 2, bx2 - 2, top + 3, 0xffef8a76);                       // light on its edge
++    };
++    if (blockRow < 0)
++        drawBlock();
++    for (int y = 0; y < lv.h; y++) {
++        for (int x = 0; x < lv.w; x++) {
++            char s = lv.squares[y * lv.w + x];
++            float x1 = ox + x * c, y1 = oy + y * c, x2 = x1 + c - 1, y2 = y1 + c - 1;
++            bool bridge = (s >= 'a' && s <= 'h') || (s >= 'A' && s <= 'H');
++            if (tmbAt(x, y) == '.' || (x == tmb.brokeX && y == tmb.brokeY)) {
++                if (bridge) { // where a bridge comes: a faint outline
++                    constexpr uint32_t faint = 0xff4a5262;
++                    tmbBox(layer, &rect, x1 + 1, y1 + 1, x2 - 1, y1 + 1, faint);
++                    tmbBox(layer, &rect, x1 + 1, y2 - 1, x2 - 1, y2 - 1, faint);
++                    tmbBox(layer, &rect, x1 + 1, y1 + 1, x1 + 1, y2 - 1, faint);
++                    tmbBox(layer, &rect, x2 - 1, y1 + 1, x2 - 1, y2 - 1, faint);
++                }
++                continue;
++            }
++            uint32_t topColor = (x + y) % 2 ? 0xffb9bec8 : 0xffc6cad3, sideColor = 0xff707684;
++            if (s == '~')
++                topColor = 0xffe39a48, sideColor = 0xff9a5c22;
++            else if (bridge)
++                topColor = 0xff8ea7c4, sideColor = 0xff52647c;
++            tmbBox(layer, &rect, x1, y2 + 1, x2, y2 + side, sideColor);
++            tmbBox(layer, &rect, x1, y1, x2, y2, topColor);
++            float mx = x1 + c / 2, my = y1 + c / 2;
++            if (s == 'G') { // the goal: a hole
++                tmbBox(layer, &rect, x1 + 1, y1 + 1, x2 - 1, y2 - 1, 0xff2a2c34);
++                tmbBox(layer, &rect, x1 + 2, y1 + 3, x2 - 2, y2 - 1, 0xff0c0c10);
++            } else if (s == '~') { // cracks
++                tmbBox(layer, &rect, x1 + c * 0.2f, my - 1, mx, my - 1, 0xffb06a2a);
++                tmbBox(layer, &rect, mx, y1 + c * 0.25f, mx, my + c * 0.25f, 0xffb06a2a);
++                tmbBox(layer, &rect, mx, my + 2, x2 - c * 0.2f, my + 2, 0xffb06a2a);
++            } else if (s >= '1' && s <= '8') { // a switch: a round button, a hard one with a square in it
++                float r = c * 0.32f;
++                bool hard = lv.hard >> (s - '1') & 1;
++                tmbBox(layer, &rect, mx - r, my - r, mx + r, my + r, 0xff50565f, LV_RADIUS_CIRCLE);
++                tmbBox(layer, &rect, mx - r + 1, my - r + 1, mx + r - 1, my + r - 1, hard ? 0xffd04848 : 0xff3a8ad8,
++                       LV_RADIUS_CIRCLE);
++                if (hard)
++                    tmbBox(layer, &rect, mx - r * 0.4f, my - r * 0.4f, mx + r * 0.4f, my + r * 0.4f, 0xfff0e8e0);
++            } else if (bridge) { // planks
++                for (float py = y1 + c * 0.3f; py < y2; py += c * 0.3f)
++                    tmbBox(layer, &rect, x1 + 1, py, x2 - 1, py, 0xff6f88a6);
++            }
++        }
++        if (y == blockRow)
++            drawBlock();
++    }
++    if (blockRow >= lv.h)
++        drawBlock();
++    layer->_clip_area = clip;
++}
++
++/**
++ * @brief keys: the arrows (the trackball, W A S D, H J K L) roll the block; R starts the level again, N and B
++ *        go to the next and the level before; Enter (the trackball press) goes to the buttons, Esc closes.
++ *        On the buttons the arrows go along them, Esc goes back
++ */
++static void tmbKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    // the letters act on the field also when one of the buttons has the focus
++    if (obj != tmb.field && k && k < 0x80 && strchr("wasdrnb", (int)k)) {
++        obj = tmb.field;
++        lv_group_focus_obj(tmb.field);
++    }
++    if (obj == tmb.field) {
++        uint32_t arrow = gameArrow(key);
++        if (arrow == LV_KEY_LEFT)
++            tmbRoll(-1, 0);
++        else if (arrow == LV_KEY_RIGHT)
++            tmbRoll(1, 0);
++        else if (arrow == LV_KEY_UP)
++            tmbRoll(0, -1);
++        else if (arrow == LV_KEY_DOWN)
++            tmbRoll(0, 1);
++        else if (k == 'r')
++            tmbRestart();
++        else if (k == 'n')
++            tmbGoTo(tmb.cur + 1);
++        else if (k == 'b')
++            tmbGoTo(tmb.cur - 1);
++        else if (key == LV_KEY_ENTER)
++            lv_group_focus_obj(tmb.again);
++        else if (key == LV_KEY_ESC)
++            closeTmb();
++        else
++            return;
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(tmb.field);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        auto it = std::find(tmb.chain.begin(), tmb.chain.end(), obj);
++        if (it != tmb.chain.end()) {
++            int32_t i = it - tmb.chain.begin() + (key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++            if (i >= 0 && i < (int32_t)tmb.chain.size())
++                lv_group_focus_obj(tmb.chain[i]);
++        }
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *tmbButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t onClick)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, onClick, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, tmbKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++/**
++ * @brief Tumbler over the whole home panel: the level on the left; close, the level and the moves, the keys
++ *        (or what was wrong with the level file), the level before and after, and again on the right
++ */
++static void createTumbler(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = tmb.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_set_scrollable(panel, false);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, sideW = 76, bh = 26;
++    tmb.fw = w - 3 * gap - sideW;
++    tmb.fh = h - 2 * gap;
++    lv_obj_t *field = tmb.field = lv_obj_create(panel);
++    lv_obj_remove_style_all(field);
++    lv_obj_set_pos(field, gap, gap);
++    lv_obj_set_size(field, tmb.fw, tmb.fh);
++    lv_obj_set_scrollable(field, false);
++    lv_obj_set_clickable(field, true);
++    lv_obj_add_event_cb(field, tmbDrawField, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        field,
++        [](lv_event_t *e) {
++            // a touch tips the block towards it: the way it is farthest from the block's middle
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++                return;
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(tmb.field, &a);
++            const TmbLevel &lv = tmb.levels[tmb.cur];
++            float c = std::min(22.0f, std::min((float)tmb.fw / lv.w, tmb.fh / (lv.h + 1.45f))), rise = c * 0.6f;
++            float side = std::max(2.0f, c * 0.25f);
++            float ox = a.x1 + (tmb.fw - c * lv.w) / 2, oy = a.y1 + (tmb.fh - c * lv.h - 2 * rise - side) / 2 + 2 * rise;
++            float mx = ox + (tmb.x + (tmb.lie == 1 ? 1 : 0.5f)) * c, my = oy + (tmb.y + (tmb.lie == 2 ? 1 : 0.5f)) * c;
++            float dx = pt.x - mx, dy = pt.y - my;
++            if (fabsf(dx) > fabsf(dy))
++                tmbRoll(dx > 0 ? 1 : -1, 0);
++            else
++                tmbRoll(0, dy > 0 ? 1 : -1);
++        },
++        LV_EVENT_PRESSED, NULL);
++    lv_obj_add_event_cb(field, tmbKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(field, (lv_obj_flag_t)(LV_OBJ_FLAG_LETTER_KEYS | LV_OBJ_FLAG_ARROW_KEYS));
++    lv_group_add_obj(lv_group_get_default(), field);
++
++    // right of the level: close, the level and the moves, the keys, the level before and after, and again
++    int32_t x = gap + tmb.fw + gap, sw = w - x - gap;
++    tmb.close = tmbButton(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closeTmb(); });
++    tmb.status = lv_label_create(panel);
++    lv_obj_set_width(tmb.status, sw);
++    lv_label_set_long_mode(tmb.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(tmb.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(tmb.status, x + 1, gap + bh + 4);
++    tmb.help = lv_label_create(panel);
++    lv_obj_set_width(tmb.help, sw);
++    lv_label_set_long_mode(tmb.help, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(tmb.help, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(tmb.help, lv_color_hex(0xff9aa3ad), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_long_mode(tmb.help, LV_LABEL_LONG_DOT);
++    lv_obj_set_x(tmb.help, x + 1);
++    int32_t half = (sw - gap) / 2;
++    tmb.prev = tmbButton(panel, "<", x, h - 2 * gap - 2 * bh, half, bh, [](lv_event_t *e) { tmbGoTo(tmb.cur - 1); });
++    tmb.next = tmbButton(panel, ">", x + sw - half, h - 2 * gap - 2 * bh, half, bh,
++                         [](lv_event_t *e) { tmbGoTo(tmb.cur + 1); });
++    tmb.again = tmbButton(panel, _("Again"), x, h - gap - bh, sw, bh, [](lv_event_t *e) {
++        tmbRestart();
++        lv_group_focus_obj(tmb.field);
++    });
++
++    // what was wrong with the level file, over the bottom of the level until the first move
++    tmb.noteLabel = lv_label_create(panel);
++    lv_obj_set_width(tmb.noteLabel, tmb.fw - 8);
++    lv_label_set_long_mode(tmb.noteLabel, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(tmb.noteLabel, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(tmb.noteLabel, lv_color_hex(0xffffe8a0), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(tmb.noteLabel, lv_color_hex(0xff202830), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(tmb.noteLabel, LV_OPA_90, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(tmb.noteLabel, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(tmb.noteLabel, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_align(tmb.noteLabel, LV_ALIGN_BOTTOM_LEFT, gap + 4, -gap - 4);
++    lv_obj_set_hidden(tmb.noteLabel, true);
++
++    tmb.chain = {field, tmb.close, tmb.prev, tmb.next, tmb.again};
++    tmbLoad();
++    tmb.timer = lv_timer_create(tmbTick, tmbTickMs, NULL);
++    lv_timer_pause(tmb.timer);
++}
++
++static void openTumbler(void)
++{
++    if (!tmb.panel)
++        createTumbler();
++    // the level file again, as it may have been changed on the card since: the level played before goes on
++    // where it was when it is still the same, and is found again by its name when it has moved
++    std::string name, squares;
++    if (!tmb.levels.empty()) {
++        name = tmb.levels[tmb.cur].name;
++        squares = tmb.levels[tmb.cur].squares;
++    }
++    tmbLoadLevels();
++    lv_label_set_text(tmb.noteLabel, tmb.note.c_str());
++    lv_obj_set_hidden(tmb.noteLabel, tmb.note.empty());
++    int n = (int)tmb.levels.size();
++    if (!name.empty() && !(tmb.cur < n && tmb.levels[tmb.cur].name == name)) {
++        for (int i = 0; i < n; i++) {
++            if (tmb.levels[i].name == name) {
++                tmb.cur = i;
++                break;
++            }
++        }
++    }
++    tmb.cur = std::min(std::max(0, tmb.cur), n - 1);
++    if (squares.empty() || tmb.levels[tmb.cur].name != name || tmb.levels[tmb.cur].squares != squares)
++        tmbRestart();
++    else
++        tmbShowStatus();
++    lv_obj_set_hidden(tmb.panel, false);
++    lv_obj_move_foreground(tmb.panel);
++    lv_timer_resume(tmb.timer);
++    lv_group_focus_obj(tmb.field);
++}
++
++// the icon: a block standing on the edge of a slab, in a 36 x 36 design
++static bool tmbIconShape(float x, float y)
++{
++    if (x >= 3 && x <= 33 && y >= 27 && y <= 32) // the slab
++        return true;
++    if (x >= 11 && x <= 23 && y >= 3 && y <= 24 && !(y >= 9 && y <= 10)) // the block, its top face apart
++        return true;
++    return false;
++}
++
++static void createTumblerTile(void)
++{
++    static lv_image_dsc_t icon;
++    tmbTile = createAppTile(shapeIcon(icon, tmbIconShape), _("Tumbler"), [](lv_event_t *e) { openTumbler(); });
++}
++
++#undef tmb
++
+ // "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
+ // squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
+ // firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
+@@ -43817,6 +44690,7 @@
+     createMzTile();
+     createTrackRunnerTile();
+     createCrossingTile();
++    createTumblerTile();
+     createBlocksTile();
+     createWarshipsTile();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));

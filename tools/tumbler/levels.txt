@@ -1,0 +1,117 @@
+; Tumbler levels. Edit this file, add your own, then open Tumbler again.
+; A level starts with a line "level <its name>", then its rows of squares:
+;   .  nothing (a space is nothing too)   #  floor
+;   S  the start (the block stands here)  G  the goal: stand the block up on it
+;   ~  thin floor: it breaks under the block standing up, lying on it is fine
+;   1 to 8  a switch for the bridges a to h (1 for a, 2 for b, and so on)
+;   a to h  a bridge that is away at the start, A to H one that is there
+; A switch is pressed by any part of the block and turns its bridges over.
+; A line "switch <n> hard" makes switch n react only to the block standing on it,
+; "switch <n> open" or "switch <n> close" makes it only bring or only take its bridges.
+; Lines starting with ; are notes. At most 24 squares wide and 16 rows.
+
+level First steps
+#S#
+###
+#G#
+
+level Corner
+####G
+###..
+#S#..
+
+level Long way round
+....#G
+..#S##
+######
+###...
+##....
+
+level Two rooms
+##S....###
+##.....###
+########..
+.....###..
+.....G#...
+
+level Thin floor
+S......
+#.###..
+#.###..
+####~..
+....~##
+G##.###
+.######
+
+level Mind the cracks
+......####
+##....####
+##.####..#
+###~###..G
+.##..#...#
+.######S##
+
+level First switch
+...a##.S
+..####.#
+###.####
+#a#..###
+G......1
+
+level Three bridges
+.##a####..
+####...a..
+.###...a##
+..###..###
+..##S..###
+...#.....#
+.1##.....G
+
+level Heavy press
+###.....
+#G#.....
+#a......
+a###.##.
+..#####a
+....####
+.....#S#
+.....1..
+switch 1 hard
+
+level Cracks and a bridge
+........###
+........###
+.........##
+1.##~###.##
+#####.####.
+###.#S###a.
+.##......G.
+
+level Two switches
+........a#.
+G####...#2#
+b1.###b.S##
+...b##b#.##
+......####b
+
+level Everything at once
+.......#a.
+....#####~
+...###.S##
+...#.a.###
+G..#....#.
+###1....#.
+b#a....2#.
+~##....##.
+switch 1 hard
+
+level The long climb
+.......2..
+..~#a..#..
+..##b1.#..
+..b.#.####
+..#.##..##
+~~#####.##
+b#~.######
+b##S..G...
+switch 1 hard
